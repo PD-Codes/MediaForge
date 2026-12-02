@@ -1,7 +1,13 @@
 import re
+from functools import cached_property
 from html import unescape
+from urllib.parse import urljoin
 
-from ...config import MEDIAFORGE_SERIES_PATTERN, GLOBAL_SESSION, logger
+from bs4 import BeautifulSoup
+
+from ...config import (
+    MEDIAFORGE_SERIES_PATTERN, GLOBAL_SESSION, aniworld_saved_path, aniworld_saved_url, logger,
+)
 from ..common.page_cache import fetch_page, forget as forget_page
 from ..common import clean_title
 from .season import AniworldSeason
@@ -76,7 +82,7 @@ class AniworldSeries:
         if not self.is_valid_aniworld_series_url(url):
             raise ValueError(f"Invalid AniWorld series URL: {url}")
 
-        self.url = url
+        self.url = aniworld_saved_url(url)
 
         # Extracted from self.html
         self.__title = None
@@ -250,6 +256,12 @@ class AniworldSeries:
 
         return get_all_seasons_by_query(self.title)
 
+    @cached_property
+    def _modern_page(self):
+        if "series-hero__title" in self._html:
+            return BeautifulSoup(self._html, "html.parser")
+        return None
+
     def __extract_title(self):
         """Extract the series title from the header block. Sample markup:
 
@@ -263,6 +275,10 @@ class AniworldSeries:
         logger.debug("extracting title...")
 
         html = self._html
+        if self._modern_page is not None:
+            title = self._modern_page.select_one("h1.series-hero__title")
+            if title:
+                return title.get_text(" ", strip=True)
 
         # Four strategies, most specific first. The old code had one, and it was
         # ``html.find('<div class="series-title">')`` — an exact substring match against a
@@ -444,6 +460,10 @@ class AniworldSeries:
         """
         logger.debug("extracting description...")
 
+        if self._modern_page is not None:
+            description = self._modern_page.select_one("p.series-desc")
+            return description.get_text(" ", strip=True) if description else None
+
         html = self._html
 
         marker = 'class="seri_des"'
@@ -482,6 +502,9 @@ class AniworldSeries:
             </ul>
         </div>
         """
+        if self._modern_page is not None:
+            return [link.get_text(" ", strip=True) for link in
+                    self._modern_page.select(".series-hero__meta-genres a[href]")]
         logger.debug("extracting genres...")
 
         html = self._html
@@ -531,6 +554,10 @@ class AniworldSeries:
             <a href="https://www.imdb.com/title/tt8690728" title="IMDB ID: " data-imdb="tt8690728" class="imdb-link" target="_blank" rel="noopener">IMDB</a>
         </div>
         """
+        if self._modern_page is not None:
+            years = [link.get_text(strip=True) for link in
+                     self._modern_page.select('.series-hero__meta a[href^="/jahr/"]')]
+            return "-".join(dict.fromkeys(years)) or None
         logger.debug("extracting release year…")
 
         html = self._html
@@ -588,6 +615,11 @@ class AniworldSeries:
         <div class="seriesCoverBox"><img src="/public/img/cover/sentenced-to-be-a-hero-stream-cover-R6nfhysg9tvuw9XnflBmesyEmaLPrtp1_220x330.png" data-src="/public/img/cover/sentenced-to-be-a-hero-stream-cover-R6nfhysg9tvuw9XnflBmesyEmaLPrtp1_220x330.png" alt="Sentenced to Be a Hero, Cover, HD, Anime Stream, ganze Folge" itemprop="image" title="Cover Sentenced to Be a Hero AniWorld" class="loaded" data-was-processed="true"><noscript><img src="/public/img/cover/sentenced-to-be-a-hero-stream-cover-R6nfhysg9tvuw9XnflBmesyEmaLPrtp1_220x330.png" alt="Sentenced to Be a Hero, Cover, HD, Anime Stream, ganze Folge" itemprop="image" title="Cover Sentenced to Be a Hero AniWorld"></noscript></div>
         """
         logger.debug("extracting poster url...")
+
+        if self._modern_page is not None:
+            image = self._modern_page.select_one(".series-hero__poster img")
+            poster = (image.get("data-src") or image.get("src")) if image else None
+            return urljoin(self.url, poster) if poster else None
 
         html = self._html
 
@@ -866,11 +898,8 @@ class AniworldSeries:
         <a href="https://www.imdb.com/title/tt2230051" title="IMDB ID: " data-imdb="tt2230051" class="imdb-link" target="_blank" rel="noopener">IMDB</a>
         """
 
-        match = re.search(r'data-imdb="(tt\d+)"', self._html)
-        if match:
-            return match.group(1)
-
-        return None
+        match = re.search(r'(?:data-imdb="|https://www\.imdb\.com/title/)(tt\d+)', self._html)
+        return match[1] if match else None
 
     def __extract_movies(self):
         """Detect whether this series has a movie collection, by checking for
@@ -887,8 +916,7 @@ class AniworldSeries:
 
         # Look for the Filme link
         marker = 'title="Alle Filme">Filme</a>'
-        pos = html.find(marker)
-        has_movies = pos != -1
+        has_movies = marker in html or 'data-season-pill="0"' in html
 
         logger.debug(f"Has movies: {has_movies}")
         return has_movies
@@ -911,12 +939,12 @@ class AniworldSeries:
         # -----------------------------
         # Extract numbered seasons
         # -----------------------------
+        slug = self.url.rsplit("/", 1)[-1]
         staffel_matches = re.findall(
-            r'href="(/anime/stream/[^/]+/staffel-(\d+))"', html
+            rf'href="(/anime/(?:stream/)?{re.escape(slug)}/staffel-[1-9]\d*)"', html
         )
-
-        for rel_url, num in staffel_matches:
-            url = "https://aniworld.to" + rel_url
+        for rel_url in staffel_matches:
+            url = urljoin(self.url, aniworld_saved_path(rel_url))
             if url in seen:
                 continue
             seen.add(url)

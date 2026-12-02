@@ -436,6 +436,10 @@
         }),
       });
       var data = await resp.json();
+      if (data.code === 'aniworld_verification') {
+        _setError(data.error, { offerSource: false });
+        return true;
+      }
       if (!resp.ok || data.error || !data.hls || !data.playlist_url) return false;
       _proxyMode   = true;
       _proxyToken  = data.token || null;

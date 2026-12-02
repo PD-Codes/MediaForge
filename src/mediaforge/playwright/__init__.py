@@ -68,6 +68,7 @@ else:
     _stub._is_turnstile_token_ready = _no_captcha_detected
     _stub._require_display = lambda *a, **k: None
     _stub.solve_sto_modal = _solve_sto_modal_stub
+    _stub.verify_aniworld_player = _unavailable
 
     # Shared bookkeeping surface used by the queue worker, web routes and
     # app startup (see queue_worker.py, routes/captcha.py, app.py).

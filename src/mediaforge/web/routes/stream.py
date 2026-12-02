@@ -9,6 +9,7 @@ Extracted from create_app as a plain route-registration function
 # telemetry/registry.py. Registry-only for now.
 """
 
+from ...models.aniworld_to.episode import AniworldVerificationRequired
 from ...providers import resolve_provider
 from ..db import get_setting
 from flask import jsonify
@@ -315,7 +316,11 @@ def register_stream_routes(app):
                 selected_language=language,
                 selected_provider=provider,
             )
+            if prov.name == "AniWorld":
+                episode.interactive_verification = True
             stream_url = episode.stream_url
+        except AniworldVerificationRequired as exc:
+            return jsonify({"error": str(exc), "code": "aniworld_verification"}), 409
         except Exception as exc:
             logger.warning("[StreamSource] resolve failed for %s (%s/%s): %s",
                            episode_url, provider, language, exc)
@@ -410,7 +415,11 @@ def register_stream_routes(app):
             episode = prov.episode_cls(
                 url=episode_url, selected_language=language, selected_provider=provider,
             )
+            if prov.name == "AniWorld":
+                episode.interactive_verification = True
             stream_url = episode.stream_url
+        except AniworldVerificationRequired as exc:
+            return jsonify({"error": str(exc), "code": "aniworld_verification"}), 409
         except Exception as exc:
             logger.warning("[StreamProxy] resolve failed for %s (%s/%s): %s",
                            episode_url, provider, language, exc)

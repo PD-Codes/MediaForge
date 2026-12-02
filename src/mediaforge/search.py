@@ -19,14 +19,16 @@ import html as html_module
 import os
 import random
 import re
+from urllib.parse import urljoin
+
+from bs4 import BeautifulSoup
 
 try:
-    from .config import GLOBAL_SESSION, logger
+    from .config import GLOBAL_SESSION, aniworld_saved_path, logger
 except ImportError:
-    from mediaforge.config import GLOBAL_SESSION, logger
+    from mediaforge.config import GLOBAL_SESSION, aniworld_saved_path, logger
 
-SEARCH_URL = "https://aniworld.to/ajax/search"
-RANDOM_URL = "https://aniworld.to/ajax/randomGeneratorSeries"
+SEARCH_URL = "https://aniworld.to/api/search/suggest"
 NEW_EPISODES_URL = "https://aniworld.to/neue-episoden"
 HOME_URL = "https://aniworld.to"
 
@@ -41,6 +43,7 @@ _homepage_lock = _threading.Lock()
 _series_html_content = None
 _series_html_at = 0.0         # unix timestamp of the last successful fetch
 _series_lock = _threading.Lock()
+_ANIWORLD_SHOW_PATH = re.compile(r"/anime/[a-z0-9-]+/?")
 
 
 def random_anime():
@@ -49,25 +52,11 @@ def random_anime():
     Used by: the browse route (``web/routes/browse.py``) "surprise me" action
     and by :func:`search` when ``MEDIAFORGE_RANDOM_ANIME=1``.
     """
-    data = {"productionStart": "all", "productionEnd": "all", "genres[]": "all"}
-
     try:
-        response = GLOBAL_SESSION.post(RANDOM_URL, data=data)
-        response.raise_for_status()
-        result = response.json()
+        from mediaforge.catalogue import fetch_aniworld_catalogue
 
-        if not result:
-            logger.error("Random anime response is empty")
-            return None
-
-        # Pick a random anime from the list
-        series = random.choice(result)
-        link = series.get("link")
-        if link:
-            return f"https://aniworld.to/anime/stream/{link}"
-        else:
-            logger.error("No link found in selected random anime")
-            return None
+        entries = fetch_aniworld_catalogue()
+        return random.choice(entries)["url"] if entries else None
 
     except Exception as e:
         logger.error(f"Failed to fetch random anime: {e}")
@@ -77,18 +66,27 @@ def random_anime():
 def query(keyword):
     """Send a search request to Aniworld with given keyword.
 
-    Returns the raw JSON list of matches (or None on invalid JSON).
+    Returns series results with the link shape used by search and Auto-Sync.
     Used by: ``web/routes/search.py`` and ``web/routes/autosync.py`` (imported
     there as ``aniworld_query``).
     """
     # budget: one total time limit across the mirror list. Without it a dead
     # primary cost the full timeout per mirror (3 x 10 s) while the browser had
     # long given up on the request.
-    response = GLOBAL_SESSION.post(SEARCH_URL, data={"keyword": keyword}, timeout=10, budget=12)
+    response = GLOBAL_SESSION.get(SEARCH_URL, params={"term": keyword}, timeout=10, budget=12)
     try:
-        return response.json()  # Returns a list of dicts
+        payload = response.json()
     except ValueError:
         return None
+    shows = payload.get("shows") if isinstance(payload, dict) else None
+    if not isinstance(shows, list):
+        return None
+    return [
+        {"name": item["name"], "link": aniworld_saved_path(item["url"])}
+        for item in shows
+        if isinstance(item, dict) and isinstance(item.get("name"), str) and item["name"]
+        and isinstance(item.get("url"), str) and _ANIWORLD_SHOW_PATH.fullmatch(item["url"])
+    ]
 
 
 def fetch_new_episodes():
@@ -214,7 +212,30 @@ def _extract_cover_list(html, heading):
     Finds the section identified by the <h2> heading text, then extracts
     coverListItem entries until the next section.
     """
-    # Find the heading position
+    heading_id = {"Neue Animes": "v2-new-title", "Derzeit beliebt": "v2-trending-title"}[heading]
+    section = BeautifulSoup(html, "html.parser").select_one(f'section[aria-labelledby="{heading_id}"]')
+    if section is not None:
+        results = {}
+        for link in section.select("a.v2-poster[href]"):
+            path = link["href"]
+            if not _ANIWORLD_SHOW_PATH.fullmatch(path):
+                continue
+            title = link.select_one(".v2-poster__title")
+            if not title:
+                continue
+            genre = link.select_one(".v2-poster__sub")
+            image = link.select_one("img")
+            poster = (image.get("data-src") or image.get("src")) if image else None
+            url = HOME_URL + aniworld_saved_path(path)
+            results.setdefault(url, {
+                "title": title.get("title") or title.get_text(" ", strip=True),
+                "url": url,
+                "genre": genre.get_text(" ", strip=True) if genre else "",
+                "poster_url": urljoin(HOME_URL, poster) if poster else "",
+            })
+        return list(results.values())
+
+    # Find the heading position on the legacy page.
     heading_pattern = re.compile(rf"<h2>\s*{re.escape(heading)}\s*</h2>", re.IGNORECASE)
     heading_match = heading_pattern.search(html)
     if not heading_match:
