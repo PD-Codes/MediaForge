@@ -1,7 +1,21 @@
 import re
+from urllib.parse import urljoin
 
-from ...config import MEDIAFORGE_SEASON_PATTERN, GLOBAL_SESSION, logger
+from bs4 import BeautifulSoup
+
+from ...config import (
+    MEDIAFORGE_EPISODE_PATTERN, MEDIAFORGE_SEASON_PATTERN, GLOBAL_SESSION,
+    aniworld_saved_url, logger,
+)
 from .episode import AniworldEpisode
+
+
+_LANGUAGE_CHIPS = {
+    ("#icon-flag-german", True): "German Sub",
+    ("#icon-flag-english", True): "English Sub",
+    ("#icon-flag-german", False): "German Dub",
+    ("#icon-flag-english", False): "English Dub",
+}
 
 
 class AniworldSeason:
@@ -39,7 +53,7 @@ class AniworldSeason:
         if not self.is_valid_aniworld_season_url(url):
             raise ValueError(f"Invalid AniWorld season URL: {url}")
 
-        self.url = url
+        self.url = aniworld_saved_url(url)
 
         self._series = series
 
@@ -68,10 +82,7 @@ class AniworldSeason:
     def series(self):
         if self._series is None:
             # Extract series URL from season URL by removing /staffel-X or /filme part
-            if self.are_movies:
-                series_url = self.url.split("/filme")[0]
-            else:
-                series_url = self.url.split("/staffel-")[0]
+            series_url = self.url.rsplit("/", 1)[0]
             from .series import AniworldSeries
 
             self._series = AniworldSeries(series_url)
@@ -129,10 +140,7 @@ class AniworldSeason:
             bool: True if the URL matches the movie collection pattern,
                 otherwise False.
         """
-        return (
-            re.fullmatch(r"https://aniworld\.to/anime/stream/[^/]+/filme", self.url)
-            is not None
-        )
+        return self.url.endswith("/filme")
 
     def __extract_season_number(self):
         """
@@ -154,7 +162,7 @@ class AniworldSeason:
         if self.are_movies:
             return 0
 
-        match = re.search(r"staffel-(\d+)", self.url)
+        match = re.search(r"/staffel-(\d+)$", self.url)
         if match:
             return int(match.group(1))
 
@@ -199,6 +207,8 @@ class AniworldSeason:
         logger.debug("extracting episodes...")
 
         html = self._html
+        if "episode-table" in html:
+            return self._extract_modern_episodes(html)
         episodes = []
 
         marker = 'itemtype="http://schema.org/Episode"'
@@ -315,6 +325,33 @@ class AniworldSeason:
 
         return episodes
 
+    def _extract_modern_episodes(self, html):
+        episodes = {}
+        page = BeautifulSoup(html, "html.parser")
+        for row in page.select("table.episode-table tr.episode-row[onclick]"):
+            target = re.search(r"""['"](/anime/[^'"]+)['"]""", row["onclick"])
+            if not target:
+                continue
+            url = aniworld_saved_url(urljoin(self.url, target[1]))
+            if (not MEDIAFORGE_EPISODE_PATTERN.fullmatch(url)
+                    or url.rsplit("/", 1)[0] != self.url or url in episodes):
+                continue
+            german = row.select_one(".episode-title-ger")
+            english = row.select_one(".episode-title-eng")
+            languages = []
+            for flag in row.select(".episode-language-cell .lang-chip use[href]"):
+                chip = flag.find_parent(class_="lang-chip")
+                language = _LANGUAGE_CHIPS.get((flag["href"], "lang-chip--sub" in chip["class"]))
+                if language and language not in languages:
+                    languages.append(language)
+            episodes[url] = AniworldEpisode(
+                series=self.series, season=self, url=url,
+                title_de=german.get_text(" ", strip=True) if german else "",
+                title_en=english.get_text(" ", strip=True) if english else "",
+                listed_languages=languages,
+            )
+        return list(episodes.values())
+
     def __extract_episode_count(self):
         """
         Counts episodes by counting episode markers in HTML without full extraction
@@ -322,6 +359,8 @@ class AniworldSeason:
         logger.debug("counting episodes...")
 
         html = self._html
+        if "episode-table" in html:
+            return len(self.episodes)
 
         marker = 'itemtype="http://schema.org/Episode"'
         count = 0
