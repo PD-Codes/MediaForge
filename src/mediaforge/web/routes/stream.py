@@ -319,12 +319,13 @@ def register_stream_routes(app):
             if prov.name == "AniWorld":
                 episode.interactive_verification = True
             stream_url = episode.stream_url
-        except AniworldVerificationRequired as exc:
-            return jsonify({"error": str(exc), "code": "aniworld_verification"}), 409
+        except AniworldVerificationRequired:
+            return jsonify({"error": "Complete verification in AniWorld's player.",
+                            "code": "aniworld_verification"}), 409
         except Exception as exc:
             logger.warning("[StreamSource] resolve failed for %s (%s/%s): %s",
                            episode_url, provider, language, exc)
-            return jsonify({"error": f"Stream konnte nicht aufgelöst werden: {exc}"}), 502
+            return jsonify({"error": "Stream konnte nicht aufgelöst werden"}), 502
 
         if not stream_url:
             return jsonify({"error": "Kein Stream-Link gefunden"}), 502
@@ -418,12 +419,13 @@ def register_stream_routes(app):
             if prov.name == "AniWorld":
                 episode.interactive_verification = True
             stream_url = episode.stream_url
-        except AniworldVerificationRequired as exc:
-            return jsonify({"error": str(exc), "code": "aniworld_verification"}), 409
+        except AniworldVerificationRequired:
+            return jsonify({"error": "Complete verification in AniWorld's player.",
+                            "code": "aniworld_verification"}), 409
         except Exception as exc:
             logger.warning("[StreamProxy] resolve failed for %s (%s/%s): %s",
                            episode_url, provider, language, exc)
-            return jsonify({"error": f"Stream konnte nicht aufgelöst werden: {exc}"}), 502
+            return jsonify({"error": "Stream konnte nicht aufgelöst werden"}), 502
 
         if not stream_url:
             return jsonify({"error": "Kein Stream-Link gefunden"}), 502
