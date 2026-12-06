@@ -226,7 +226,7 @@ Check.txt
 FINDINGS.txt
 /.claude
 _backups/
-
+/Claude outputs/
 /MediaForge Wiki
 
 # Standalone Dev Info admin server (separate app, holds admin credentials/DB — never public)
