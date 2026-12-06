@@ -58,3 +58,45 @@ def test_submit_lookup_prefers_the_form_that_holds_the_widgets():
     assert any("altcha-widget" in sel for sel in captcha._FORM_SUBMIT_SELECTORS)
     assert any("cf-turnstile-response" in sel for sel in captcha._FORM_SUBMIT_SELECTORS)
     assert not any(sel.startswith("form:has(") for sel in captcha._PAGE_SUBMIT_SELECTORS)
+
+
+class _Frame:
+    def __init__(self, url, name="", parent=None):
+        self.url = url
+        self.name = name
+        self.parent_frame = parent
+
+
+class _Page:
+    def __init__(self, url, frames):
+        self.url = url
+        self.frames = frames
+
+
+def _off_aniworld(url):
+    return url.startswith("https://") and "aniworld.to" not in url
+
+
+def test_aniworld_hoster_comes_from_the_player_not_from_an_ad():
+    """The AniWorld gate: the hoster lands in the player-iframe, often under
+    an alias domain no list knows -- while ads sit in other frames."""
+    pick = captcha._aniworld_player_url
+    main = _Frame("https://aniworld.to/anime/x/staffel-1/episode-1")
+    ad = _Frame("https://ads.example.invalid/banner", parent=main)
+    gate = _Frame("https://aniworld.to/r?t=abc", name="player-iframe", parent=main)
+    alias = _Frame("https://alias.example.invalid/e/abc", name="player-iframe", parent=main)
+
+    assert pick(_Page(main.url, [main, ad, gate]), False, _off_aniworld) is None
+    assert pick(_Page(main.url, [main, ad, alias]), False, _off_aniworld) == alias.url
+    # Nested in the player, or a known hoster anywhere, counts as well.
+    nested = _Frame("https://alias.example.invalid/e/xyz", parent=gate)
+    assert pick(_Page(main.url, [main, ad, gate, nested]), False, _off_aniworld) == nested.url
+    voe = _Frame("https://voe.sx/e/abc", parent=main)
+    assert pick(_Page(main.url, [main, ad, voe]), False, _off_aniworld) == voe.url
+
+
+def test_aniworld_top_level_hoster_only_after_the_gate_was_submitted():
+    hoster = "https://alias.example.invalid/e/abc"
+    page = _Page(hoster, [_Frame(hoster)])
+    assert captcha._aniworld_player_url(page, False, _off_aniworld) is None
+    assert captcha._aniworld_player_url(page, True, _off_aniworld) == hoster

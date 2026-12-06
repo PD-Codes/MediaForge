@@ -279,8 +279,11 @@ class AniworldEpisode:
 
                 hoster = None
                 if self.interactive_verification or getattr(captcha._local, "queue_id", None) is not None:
+                    # .get(): an unknown label must end in "verification
+                    # required", not in a bare KeyError naming the label.
                     hoster = captcha.verify_aniworld_player(
-                        self._current_url, self.selected_provider, INVERSE_LANG_LABELS[self.selected_language],
+                        self._current_url, self.selected_provider,
+                        INVERSE_LANG_LABELS.get(self.selected_language, ""),
                     )
                 if not hoster:
                     raise AniworldVerificationRequired("Complete verification in AniWorld's player.")

@@ -43,24 +43,39 @@ _homepage_lock = _threading.Lock()
 _series_html_content = None
 _series_html_at = 0.0         # unix timestamp of the last successful fetch
 _series_lock = _threading.Lock()
+_random_pool = []             # series URLs random_anime() picks from
+_random_pool_at = 0.0         # unix timestamp of the last successful fetch
+_random_pool_lock = _threading.Lock()
 _ANIWORLD_SHOW_PATH = re.compile(r"/anime/[a-z0-9-]+/?")
 
 
 def random_anime():
-    """Fetch a random anime series from Aniworld and return its URL.
+    """Pick a random anime series from Aniworld and return its URL.
+
+    AniWorld dropped its random-series endpoint, so the pick comes from the
+    catalogue page. That page is 0.7-2.5 MB, so its URL list is kept for the
+    homepage TTL instead of being downloaded again on every click (and on
+    every search with MEDIAFORGE_RANDOM_ANIME=1). A failed refresh keeps
+    serving the previous list.
 
     Used by: the browse route (``web/routes/browse.py``) "surprise me" action
     and by :func:`search` when ``MEDIAFORGE_RANDOM_ANIME=1``.
     """
+    global _random_pool_at
     try:
-        from mediaforge.catalogue import fetch_aniworld_catalogue
+        if not _random_pool or _time.time() - _random_pool_at >= _homepage_cache_ttl:
+            with _random_pool_lock:
+                # Double-check: another request may have refreshed it meanwhile.
+                if not _random_pool or _time.time() - _random_pool_at >= _homepage_cache_ttl:
+                    from mediaforge.catalogue import fetch_aniworld_catalogue
 
-        entries = fetch_aniworld_catalogue()
-        return random.choice(entries)["url"] if entries else None
-
+                    urls = [entry["url"] for entry in fetch_aniworld_catalogue()]
+                    if urls:
+                        _random_pool[:] = urls
+                        _random_pool_at = _time.time()
     except Exception as e:
         logger.error(f"Failed to fetch random anime: {e}")
-        return None
+    return random.choice(_random_pool) if _random_pool else None
 
 
 def query(keyword):

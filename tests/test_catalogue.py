@@ -1087,7 +1087,14 @@ def test_the_url_lookups_use_their_index(app):
                 "SELECT source_id, url, title FROM catalogue_entries "
                 "WHERE ids_checked_at IS NULL OR (tmdb_id IS NULL AND ids_checked_at < ?) "
                 "ORDER BY ids_checked_at LIMIT ?", (0, 5))
-            assert "USE TEMP B-TREE" not in backfill, backfill
+            # Both halves of the WHERE have to come out of the index. How the
+            # rows get into order depends on the SQLite version: 3.45 walks
+            # the index in order and needs no sort at all, 3.53 searches the
+            # two OR branches separately and sorts only the rows they return
+            # (top-N for the LIMIT). Only that plan may carry a temp B-tree.
+            assert "idx_catalogue_entries_ids" in backfill, backfill
+            if "MULTI-INDEX OR" not in backfill:
+                assert "USE TEMP B-TREE" not in backfill, backfill
         finally:
             conn.close()
 

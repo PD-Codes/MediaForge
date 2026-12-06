@@ -17,66 +17,22 @@ WORKDIR /app
 # APT_REFRESH is the cache buster for that upgrade. Without it the layer is
 # served from the build cache as long as this RUN line is unchanged, so the
 # upgrade never re-runs and fixed packages keep showing up in Trivy scans. CI
-# fills it with a hash of the base image's pending upgrades: constant while
-# debian-security is quiet (cache hit), different the moment a fix lands
-# (rebuild). Defaults to 0 for local builds.
+# fills it with a hash of what this layer would install right now: the base
+# image's pending upgrades plus the candidate versions of every package in
+# docker/apt-packages.txt and everything those pull in. Constant while Debian
+# is quiet (cache hit), different the moment a fix lands for any of them
+# (rebuild). Hashing the base image's upgrades alone missed every package the
+# base image does not have: a fixed ffmpeg (and its libav* libraries) never
+# busted the cache, and the scan kept failing on the cached old version.
+# Defaults to 0 for local builds.
+#
+# The package list lives in docker/apt-packages.txt so the CI probe reads the
+# same list this layer installs.
 ARG APT_REFRESH=0
-RUN apt-get update && apt-get upgrade -y && apt-get install -y \
-    ffmpeg \
-    mpv \
-    # bsdtar (libarchive) reads RAR4 and RAR5, which is what .cbr comic
-    # archives are; web/comics/convert.py repacks them into a cached CBZ.
-    # Chosen over unrar-free, which cannot read RAR5, and over the non-free
-    # unrar, which is not in Debian main.
-    libarchive-tools \
-    xvfb \
-    xauth \
-    x11-utils \
-    ca-certificates \
-    dbus \
-    dbus-x11 \
-    locales \
-    tzdata \
-    fonts-liberation \
-    fonts-dejavu-core \
-    fonts-noto-core \
-    fonts-noto-color-emoji \
-    libasound2 \
-    libatk-bridge2.0-0 \
-    libatk1.0-0 \
-    libc6 \
-    libcairo2 \
-    libcups2 \
-    libdbus-1-3 \
-    libdrm2 \
-    libexpat1 \
-    libgbm1 \
-    libgcc-s1 \
-    libglib2.0-0 \
-    libgtk-3-0 \
-    libnspr4 \
-    libnss3 \
-    libpango-1.0-0 \
-    libx11-6 \
-    libx11-xcb1 \
-    libxcb1 \
-    libxcomposite1 \
-    libxcursor1 \
-    libxdamage1 \
-    libxext6 \
-    libxfixes3 \
-    libxi6 \
-    libxrandr2 \
-    libxrender1 \
-    libxss1 \
-    libxtst6 \
-    xdg-utils \
-    libgl1-mesa-dri \
-    libglx-mesa0 \
-    libxkbcommon0 \
-    libatspi2.0-0 \
-    --no-install-recommends && \
-    rm -rf /var/lib/apt/lists/* && \
+COPY docker/apt-packages.txt /tmp/apt-packages.txt
+RUN apt-get update && apt-get upgrade -y && \
+    sed 's/#.*//' /tmp/apt-packages.txt | xargs apt-get install -y --no-install-recommends && \
+    rm -rf /var/lib/apt/lists/* /tmp/apt-packages.txt && \
     sed -i 's/^# *\(de_DE.UTF-8\)/\1/' /etc/locale.gen && locale-gen && \
     ln -fs /usr/share/zoneinfo/Europe/Berlin /etc/localtime && \
     mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix && \

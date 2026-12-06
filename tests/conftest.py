@@ -23,6 +23,15 @@ os.environ.setdefault("MEDIAFORGE_NO_UPDATE_CHECK", "1")
 # session with a queue of canned responses -- a stray background request would
 # consume one of them and fail an unrelated test, depending on run order.
 os.environ.setdefault("MEDIAFORGE_NO_DOMAIN_LOOKUP", "1")
+# create_app() starts the queue, Auto-Sync, encoding, upscale and TMDB workers
+# as daemon threads. In a test run they picked up whatever an earlier test had
+# queued -- downloads and syncs of made-up aniworld.to URLs -- and ran them for
+# real, over the network, outliving the test that queued them: they called
+# functions a later test had monkeypatched, and kept logging after pytest had
+# closed its streams. "external" keeps them out of the web process, as a
+# deployment with a separate worker host does; a test that needs a worker
+# drives its loop directly.
+os.environ.setdefault("MEDIAFORGE_WORKER_MODE", "external")
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 

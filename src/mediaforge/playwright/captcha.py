@@ -49,6 +49,9 @@ module opens a hardened, fingerprint-resistant Chromium context to solve it:
   - solve_sto_modal(): s.to-specific flow that clicks a provider's play
     button to trigger its in-page Turnstile modal, then extracts the
     resulting player-iframe URL (e.g. voe.sx/e/...).
+  - verify_aniworld_player(): the same player gate on aniworld.to. Starts
+    the host button for one provider/language, passes the verification
+    modal and returns the hoster URL the player-iframe loads afterwards.
 
 Also implements ad-overlay removal, network ad-blocking during the solve,
 and fingerprint hardening (WebGL renderer spoof, persistent profile) to keep
@@ -2559,60 +2562,287 @@ def solve_sto_modal(episode_url: str, provider_name: str, language_label: str,
                 _active_sessions.pop(queue_id, None)
 
 
-def verify_aniworld_player(url, provider, language_id):
-    """Wait for the user to verify AniWorld's player and return its hoster."""
-    from contextlib import closing
-    from patchright.sync_api import sync_playwright
-    from ..config import chromium_dns_args
+# ---------------------------------------------------------------------------
+# AniWorld player gate
+# ---------------------------------------------------------------------------
+
+# Starts one host of the episode page in its player. The player-iframe is
+# emptied first: it comes up on the page's default host, which must not be
+# taken for the requested one. Its lazy loading is switched off so the frame
+# loads although it may sit outside the viewport. The click itself goes
+# through the page's own handler (it swaps the host's /r?t=... link into the
+# iframe), dispatched from JS so no ad overlay can catch it.
+_ANIWORLD_START_HOST_JS = """
+([provider, languageId]) => {
+  const want = provider.trim().toLowerCase();
+  const frame = document.getElementById('player-iframe');
+  for (const el of document.querySelectorAll('.hb-host-item[data-play-url]')) {
+    if ((el.dataset.providerName || '').trim().toLowerCase() !== want) continue;
+    if ((el.dataset.languageId || '') !== languageId) continue;
+    if (frame) {
+      frame.removeAttribute('loading');
+      frame.src = 'about:blank';
+    }
+    el.click();
+    if (frame) frame.scrollIntoView({block: 'center'});
+    return true;
+  }
+  return false;
+}
+"""
+
+
+def _aniworld_player_url(page, submitted: bool, is_hoster) -> str:
+    """The hoster URL the AniWorld player has reached, or None.
+
+    Taken from the player-iframe itself or a frame nested in it; a known
+    hoster is taken from any frame. Other third-party frames on the page are
+    ads. Once the gate form was submitted, the top-level page leaving AniWorld
+    counts too, in case the form did not target the iframe.
+    """
+    for frame in page.frames:
+        try:
+            frame_url = frame.url
+            parent = frame.parent_frame
+        except Exception:
+            continue
+        if not is_hoster(frame_url):
+            continue
+        if (frame.name == "player-iframe"
+                or (parent is not None and parent.name == "player-iframe")
+                or _is_known_provider_url(frame_url)):
+            return frame_url
+    if submitted:
+        try:
+            page_url = page.url
+        except Exception:
+            return None
+        if is_hoster(page_url):
+            return page_url
+    return None
+
+
+def verify_aniworld_player(url: str, provider: str, language_id):
+    """
+    Pass AniWorld's player verification for one host and return the hoster
+    URL the player loads afterwards (e.g. voe.sx/e/...). None on timeout,
+    when the episode page has no such host, or when no captcha browser can
+    run.
+
+    AniWorld uses the same player gate as s.to: a host button loads its
+    /r?t=... link into the episode page's player-iframe. When the visitor has
+    to verify first, that frame answers with a "frameBridge" message instead
+    of the hoster, and the episode page opens a modal with Turnstile (plus
+    ALTCHA on the stricter tier). Submitting its form loads the hoster into
+    the player-iframe. So the episode page is opened, the host is started,
+    the widgets are solved and the player-iframe is watched until it leaves
+    AniWorld.
+
+    url          -- the episode page (AniworldEpisode._current_url)
+    provider     -- the host label as the page shows it (data-provider-name)
+    language_id  -- AniWorld's language id (data-language-id), e.g. "1"
+
+    Works in CLI and WebUI mode like solve_sto_modal(): inside a queued
+    download (_local.queue_id set) the browser runs offscreen and the Web UI
+    gets its screenshots and forwards clicks.
+
+    Used by: mediaforge.models.aniworld_to.episode.AniworldEpisode.provider_url
+    """
+    try:
+        from patchright.sync_api import sync_playwright
+    except ImportError:
+        raise RuntimeError(
+            "patchright ist nicht installiert. "
+            "Bitte installieren mit: pip install patchright && patchright install chromium"
+        )
+
+    from urllib.parse import urlparse as _urlparse
+
+    from ..logger import get_logger
     from ..mirrors import site_for_url
+    logger = get_logger(__name__)
+
+    def _is_hoster(candidate: str) -> bool:
+        # Host-less URLs (about:blank, data:) and every AniWorld mirror are
+        # still the player's own pages, captcha frames are the gate's widgets.
+        return (bool(candidate) and bool(_urlparse(candidate).netloc)
+                and site_for_url(candidate) != "aniworld"
+                and not _is_captcha_infra_url(candidate))
 
     queue_id = getattr(_local, "queue_id", None)
-    session = CaptchaSession() if queue_id is not None else None
-    if session is not None:
+    session_obj = None
+    if queue_id is not None:
+        session_obj = CaptchaSession()
         with _active_sessions_lock:
-            _active_sessions[queue_id] = session
+            _active_sessions[queue_id] = session_obj
+        if _on_captcha_start is not None:
+            try:
+                _on_captcha_start(queue_id, url)
+            except Exception:
+                pass
 
+    _handle = None
+    final_url = None
     try:
+        # Checked before anything is launched, as in solve_sto_modal().
         _raise_if_cancelled()
         _require_display()
-        if session is not None and _on_captcha_start:
-            _on_captcha_start(queue_id, url)
-        with sync_playwright() as playwright, closing(playwright.chromium.launch(
-            headless=False, args=chromium_dns_args(),
-        )) as browser:
-            page = browser.new_page()
-            page.goto(url, wait_until="domcontentloaded")
-            # Select the requested host in AniWorld's player. Verification stays in its UI.
-            page.evaluate("""([name, id]) => {
-                const button = [...document.querySelectorAll('.hb-host-item')].find(
-                    el => el.dataset.providerName === name && el.dataset.languageId === id);
-                if (!button) throw new Error('AniWorld hoster is unavailable');
-                const player = document.getElementById('player-iframe');
-                if (player.getAttribute('src') === button.dataset.playUrl) return;
-                const track = [...document.querySelectorAll('.hb-lang-item')].find(
-                    el => el.dataset.trackKey === button.dataset.trackKey);
-                if (track && track.getAttribute('aria-pressed') !== 'true') track.click();
-                if (player.getAttribute('src') !== button.dataset.playUrl) button.click();
-            }""", [provider, language_id])
 
-            deadline = _time.monotonic() + _captcha_timeout(90)
-            while _time.monotonic() < deadline and not page.is_closed():
-                _raise_if_cancelled()
-                frame = page.frame(name="player-iframe")
-                hoster = frame.url if frame else ""
-                if (hoster.startswith("https://") and site_for_url(hoster) != "aniworld"
-                        and not _is_captcha_infra_url(hoster)):
-                    return hoster
-                if session is not None:
-                    session._store_screenshot(page.screenshot(type="jpeg", quality=65))
-                    while not session._click_queue.empty():
-                        page.mouse.click(*session._click_queue.get_nowait())
-                page.wait_for_timeout(500)
+        with sync_playwright() as p:
+            # Set right before the gate form is submitted: from then on the
+            # ad-blocker lets third-party documents through, so the hoster can
+            # load even under an alias domain nobody can list in advance.
+            submitted = _threading.Event()
+            _handle = _launch_browser_context(
+                p, offscreen=(queue_id is not None) and not _env_flag("MEDIAFORGE_CAPTCHA_VISIBLE"),
+                ad_home=_urlparse(url).netloc, weiter_event=submitted,
+            )
+            context = _handle.context
+
+            # The hoster opens in the player-iframe, not in a tab. A new tab
+            # is an ad overlay's unless it is a known hoster.
+            tab_lock = _threading.Lock()
+            hoster_tabs: list = []
+
+            def _on_new_page(new_page):
+                try:
+                    new_page.wait_for_load_state("commit", timeout=4000)
+                    tab_url = new_page.url
+                    if _is_hoster(tab_url) and _is_known_provider_url(tab_url):
+                        with tab_lock:
+                            hoster_tabs.append(tab_url)
+                        return
+                    if _is_hoster(tab_url) and not _env_flag("MEDIAFORGE_CAPTCHA_NO_ADTAB_GUARD"):
+                        new_page.close()
+                except Exception:
+                    try:
+                        new_page.close()
+                    except Exception:
+                        pass
+
+            context.on("page", _on_new_page)
+
+            _inject_session_cookies(context, url)
+            page = context.new_page()
+            _attach_debug_listeners(page, logger)
+            _raise_if_cancelled(_handle)
+
+            logger.debug("Opening AniWorld episode for the player gate: %s", url)
+            page.goto(url, wait_until="domcontentloaded")
+            _focus_page(page)
+            _sync_session_user_agent(page)
+            _remove_ad_overlays(page)
+
+            try:
+                started = bool(page.evaluate(
+                    _ANIWORLD_START_HOST_JS, [provider or "", str(language_id or "")]))
+            except Exception as exc:
+                logger.debug("AniWorld host button could not be started: %s",
+                             type(exc).__name__)
+                started = False
+            if not started:
+                logger.warning("AniWorld: no %s host for language %s on %s",
+                               provider, language_id, url)
+                return None
+            page.wait_for_timeout(1500)
+            _remove_ad_overlays(page)
+
+            solver = _ChallengeSolver()
+            start = _time.time()
+            while _time.time() - start < _captcha_timeout(90):
+                # Cancelled while solving: tear the browser down within one
+                # iteration of the click on "Cancel".
+                _raise_if_cancelled(_handle)
+
+                # WebUI: stream screenshots, replay the user's clicks.
+                if session_obj is not None:
+                    try:
+                        session_obj._store_screenshot(page.screenshot(type="jpeg", quality=65))
+                    except Exception:
+                        pass
+                    while not session_obj._click_queue.empty():
+                        try:
+                            x, y = session_obj._click_queue.get_nowait()
+                            page.mouse.click(x, y)
+                            page.wait_for_timeout(300)
+                        except Exception:
+                            pass
+
+                # Checked before any solving: without a gate the player goes
+                # straight to the hoster.
+                final_url = _aniworld_player_url(page, submitted.is_set(), _is_hoster)
+                if not final_url:
+                    with tab_lock:
+                        final_url = hoster_tabs[-1] if hoster_tabs else None
+                if final_url:
+                    break
+
+                # Submit only once every widget in the modal has its token.
+                if not submitted.is_set() and solver.ready_to_submit(page, logger):
+                    _remove_ad_overlays(page)
+                    _focus_page(page)
+                    submitted.set()
+                    if _submit_challenge_form(page, logger):
+                        logger.info("AniWorld player gate submitted (all captcha tokens ready)")
+                    else:
+                        # Nothing went out: keep blocking third-party pages.
+                        submitted.clear()
+
+                _time.sleep(0.8)
+
+            if final_url:
+                _publish_solve_cookies(context)
+            else:
+                logger.warning("AniWorld player gate timed out for %s (language %s)",
+                               provider, language_id)
+
+            if session_obj is not None:
+                try:
+                    session_obj._store_screenshot(page.screenshot(type="jpeg", quality=65))
+                except Exception:
+                    pass
+
+            _handle.close()
+
+        return final_url
+
     except CaptchaCancelled:
-        raise RuntimeError("Download cancelled") from None
+        # Not swallowed: returning None would report "verification required"
+        # for a download the user has just cancelled.
+        logger.info("AniWorld player gate aborted -- download cancelled by the user")
+        raise RuntimeError("Download cancelled")
+
+    except CaptchaEnvironmentError as exc:
+        logger.warning("Captcha browser unavailable: %s", exc)
+        return None
+
+    except Exception as exc:
+        if cancel_requested():
+            # The cancel tore the browser down mid-call; that is no failure.
+            logger.info("AniWorld player gate aborted -- download cancelled by the user")
+            raise RuntimeError("Download cancelled") from None
+        from ..telemetry.classify import DNS_HINT, is_dns_failure
+        if str(exc) == DNS_HINT or is_dns_failure(str(exc)):
+            logger.warning("verify_aniworld_player: %s", DNS_HINT)
+            raise RuntimeError(DNS_HINT) from None
+        # Without the exception text: a failed browser launch carries the
+        # whole Chromium command line (see solve_sto_modal()).
+        logger.warning("verify_aniworld_player failed: %s (%s)",
+                       type(exc).__name__, _classify_browser_error(exc))
+        logger.debug("verify_aniworld_player failure detail", exc_info=True)
+        return None
+
     finally:
-        if session is not None:
+        if _handle is not None:
+            _handle.close()
+        if session_obj is not None:
+            session_obj.result_url = final_url
+            session_obj.done = True
+        if queue_id is not None:
+            if _on_captcha_end is not None:
+                try:
+                    _on_captcha_end(queue_id)
+                except Exception:
+                    pass
             with _active_sessions_lock:
                 _active_sessions.pop(queue_id, None)
-            if _on_captcha_end:
-                _on_captcha_end(queue_id)

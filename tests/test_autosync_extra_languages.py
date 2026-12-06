@@ -23,6 +23,20 @@ def merge_on():
     set_setting("dl_audio_track_merge", previous or "0")
 
 
+@pytest.fixture(autouse=True)
+def no_sync_run(monkeypatch):
+    """Creating or editing a job queues a sync of its series URL right away.
+
+    These tests only look at what was stored. The real sync would fetch the
+    made-up aniworld.to URL from a manual-sync thread that outlives the test
+    and, still busy, calls into whatever a later test has monkeypatched.
+    """
+    from mediaforge.web.routes import autosync as autosync_routes
+
+    monkeypatch.setattr(autosync_routes, "request_manual_sync",
+                        lambda job_id, **kwargs: "queued")
+
+
 @pytest.fixture()
 def admin(as_user):
     return as_user("admin")

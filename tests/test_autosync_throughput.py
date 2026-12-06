@@ -305,6 +305,11 @@ def manual_runner(monkeypatch):
              "now": 0, "max": 0, "seen": []}
 
     def _fake_run(job, **kwargs):
+        # A manual-sync thread left over from an earlier test stays bound to
+        # its own queue, but it looks this function up on the module, so while
+        # this test runs it lands here too. Only this runner's threads count.
+        if threading.current_thread() not in aw._manual_sync_threads:
+            return {}
         with aw._syncing_jobs_lock:
             aw._syncing_jobs.add(job["id"])
         with state["lock"]:

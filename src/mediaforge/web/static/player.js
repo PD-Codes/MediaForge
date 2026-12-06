@@ -425,6 +425,12 @@
     return _startTranscode();
   }
 
+  // The stream API answers this case in English only; localized here.
+  function _aniworldVerifyMsg() {
+    return _tr('Bitte die Verifizierung im AniWorld-Player abschließen.',
+               "Complete the verification in AniWorld's player.");
+  }
+
   async function _tryProxy() {
     try {
       _setSpinnerMsg(_tr('Stream wird vorbereitet…', 'Preparing stream…'));
@@ -437,7 +443,7 @@
       });
       var data = await resp.json();
       if (data.code === 'aniworld_verification') {
-        _setError(data.error, { offerSource: false });
+        _setError(_aniworldVerifyMsg(), { offerSource: false });
         return true;
       }
       if (!resp.ok || data.error || !data.hls || !data.playlist_url) return false;
@@ -492,7 +498,8 @@
       });
       var data = await resp.json();
       if (!resp.ok || data.error) {
-        _setError(data.error || _tr('Transcoding fehlgeschlagen', 'Transcoding failed'));
+        _setError(data.code === 'aniworld_verification' ? _aniworldVerifyMsg()
+                  : (data.error || _tr('Transcoding fehlgeschlagen', 'Transcoding failed')));
         return;
       }
       _token       = data.token;

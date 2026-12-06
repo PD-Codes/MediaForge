@@ -1,0 +1,61 @@
+# Debian packages installed into the MediaForge image, one per line.
+#
+# Read by the Dockerfile's apt layer AND by .github/workflows/docker.yaml,
+# which simulates installing exactly this list to decide whether that layer
+# has to be rebuilt (see APT_REFRESH in the Dockerfile). Keep the list here
+# only: a package missing from the probe would never refresh its layer.
+# Lines starting with # are comments.
+
+ffmpeg
+mpv
+# bsdtar (libarchive) reads RAR4 and RAR5, which is what .cbr comic
+# archives are; web/comics/convert.py repacks them into a cached CBZ.
+# Chosen over unrar-free, which cannot read RAR5, and over the non-free
+# unrar, which is not in Debian main.
+libarchive-tools
+xvfb
+xauth
+x11-utils
+ca-certificates
+dbus
+dbus-x11
+locales
+tzdata
+fonts-liberation
+fonts-dejavu-core
+fonts-noto-core
+fonts-noto-color-emoji
+libasound2
+libatk-bridge2.0-0
+libatk1.0-0
+libc6
+libcairo2
+libcups2
+libdbus-1-3
+libdrm2
+libexpat1
+libgbm1
+libgcc-s1
+libglib2.0-0
+libgtk-3-0
+libnspr4
+libnss3
+libpango-1.0-0
+libx11-6
+libx11-xcb1
+libxcb1
+libxcomposite1
+libxcursor1
+libxdamage1
+libxext6
+libxfixes3
+libxi6
+libxrandr2
+libxrender1
+libxss1
+libxtst6
+xdg-utils
+libgl1-mesa-dri
+libglx-mesa0
+libxkbcommon0
+libatspi2.0-0
