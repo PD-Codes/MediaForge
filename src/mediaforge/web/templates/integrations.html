@@ -154,7 +154,7 @@
       </div>
 
       <label class="settings-checkbox-row" for="seerrAutoEnabled">
-        <input type="checkbox" class="chb-main" id="seerrAutoEnabled" />
+        <input type="checkbox" class="chb-main" id="seerrAutoEnabled" onchange="saveSeerrAuto()" />
         <span>{{ _('Download Seerr requests automatically') }}</span>
       </label>
 
@@ -164,14 +164,14 @@
         </div>
         <div class="settings-row-right">
           <div class="uptime-num-field">
-            <input type="number" id="seerrAutoInterval" class="integ-num" min="5" max="1440" step="1" />
+            <input type="number" id="seerrAutoInterval" class="integ-num" min="5" max="1440" step="1" onchange="saveSeerrAuto()" />
             <span class="uptime-num-unit">{{ _('min') }}</span>
           </div>
         </div>
       </div>
 
       <label class="settings-checkbox-row" for="seerrAutoSpecials">
-        <input type="checkbox" class="chb-main" id="seerrAutoSpecials" />
+        <input type="checkbox" class="chb-main" id="seerrAutoSpecials" onchange="saveSeerrAuto()" />
         <span>{{ _('Include season 0 (specials, films of a series)') }}</span>
       </label>
 
@@ -191,7 +191,6 @@
       <ul class="integ-auto-excluded" id="seerrAutoExcluded"></ul>
 
       <div class="integ-auto-actions">
-        <button type="button" onclick="saveSeerrAuto()">{{ _('Save') }}</button>
         <button type="button" class="btn btn-secondary" id="seerrAutoRunBtn" onclick="runSeerrAuto()">{{ _('Check now') }}</button>
       </div>
 

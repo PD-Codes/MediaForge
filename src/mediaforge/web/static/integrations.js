@@ -166,6 +166,8 @@ function _seerrAutoBuildSelect(sourceId, kind, data) {
     o.title = cp.path || "";
     sel.appendChild(o);
   });
+  // Saved on change, like every other setting on this page.
+  sel.addEventListener("change", saveSeerrAuto);
   const cur = ((data.paths || {})[sourceId] || {})[kind];
   sel.value = cur === null || cur === undefined ? "" : String(cur);
   // A stored id that no longer exists falls back to the default entry.
@@ -184,6 +186,8 @@ function _seerrAutoRender(data) {
 
   const warn = document.getElementById("seerrAutoNotConfigured");
   if (warn) warn.hidden = !!data.configured;
+  const run = document.getElementById("seerrAutoRunBtn");
+  if (run) run.disabled = !(data.enabled && data.configured);
 
   const body = document.getElementById("seerrAutoPathsBody");
   if (body) {
@@ -320,6 +324,7 @@ async function saveSeerrAuto() {
   const payload = _seerrAutoCollect();
   if (!(payload.interval_minutes >= 5 && payload.interval_minutes <= 1440)) {
     showToast(_seerrAutoError("invalid_interval"));
+    if (_seerrAutoData) _seerrAutoRender(_seerrAutoData);   // back to what is stored
     return;
   }
   try {
@@ -331,9 +336,15 @@ async function saveSeerrAuto() {
     const data = await resp.json();
     if (!resp.ok) {
       showToast(_seerrAutoError(data.error));
+      if (_seerrAutoData) _seerrAutoRender(_seerrAutoData);
       return;
     }
-    _seerrAutoRender(data);
+    // Only the status follows: rebuilding the table would take the select the
+    // user is in away from under the pointer.
+    _seerrAutoData = data;
+    const run = document.getElementById("seerrAutoRunBtn");
+    if (run) run.disabled = !(data.enabled && data.configured);
+    _seerrAutoRenderStatus(data);
     showToast(t("Automatische Downloads gespeichert", "Automatic downloads saved"));
   } catch (e) {
     showToast(t("Fehler: ", "Error: ") + e.message);

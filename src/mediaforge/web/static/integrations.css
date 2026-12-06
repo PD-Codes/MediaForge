@@ -765,6 +765,23 @@
 }
 .integ-auto-excluded strong { color: var(--text); font-weight: 600; }
 
+/* Same inset as the .settings-row / .settings-checkbox-row lines above them
+   (settings_rows.css: 22px, 12px from 768px down). */
+.integ-auto-subtitle,
+.integ-auto-excluded,
+.integ-auto-actions,
+.integ-auto-status { margin-left: 22px; margin-right: 22px; }
+.integ-auto-excluded { padding-left: 18px; }
+.integ-auto-status { padding-bottom: 16px; }
+.integ-auto-table { margin-left: 22px; margin-right: 22px; width: calc(100% - 44px); }
+@media (max-width: 768px) {
+  .integ-auto-subtitle,
+  .integ-auto-excluded,
+  .integ-auto-actions,
+  .integ-auto-status { margin-left: 12px; margin-right: 12px; }
+  .integ-auto-table { margin-left: 12px; margin-right: 12px; width: calc(100% - 24px); }
+}
+
 @media (max-width: 640px) {
   /* Stack the path table: one block per source, label above each select. */
   .integ-auto-table,
@@ -786,4 +803,8 @@
   }
   .integ-auto-table td .integ-select { max-width: none; }
   .integ-auto-actions > button { flex: 1 1 140px; }
+}
+@media (max-width: 640px) {
+  /* Stacked as blocks there: the margins alone set the width. */
+  .integ-auto-table { width: auto; }
 }
