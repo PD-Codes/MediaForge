@@ -26,6 +26,7 @@ from .config import (
     MEDIAFORGE_EPISODE_PATTERN,
     MEDIAFORGE_SEASON_PATTERN,
     MEDIAFORGE_SERIES_PATTERN,
+    aniworld_saved_url,
     ANIWAVES_EPISODE_PATTERN,
     ANIWAVES_SERIES_PATTERN,
     FILMO_MOVIE_PATTERN,
@@ -285,7 +286,7 @@ def normalize_url(url: str) -> str:
     # remove trailing slash
     path = path.rstrip("/")
 
-    return urlunparse(parsed._replace(path=path))
+    return aniworld_saved_url(urlunparse(parsed._replace(path=path)))
 
 
 def series_url_for(url: str) -> str:
@@ -311,6 +312,7 @@ def series_url_for(url: str) -> str:
     """
     if not url:
         return url
+    url = aniworld_saved_url(url)
     try:
         normalized = normalize_url(url)
         provider = resolve_provider(normalized)

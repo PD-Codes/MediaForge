@@ -9,10 +9,33 @@
 """
 
 import io
+from unittest.mock import Mock
 
 import pytest
 
 from mediaforge.web import stream_proxy as sp
+from mediaforge.web.routes import stream
+
+
+@pytest.mark.parametrize("route", ["start-source", "start-proxy"])
+def test_stream_resolution_errors_use_public_messages(route, as_user, monkeypatch):
+    resolve = Mock(side_effect=[
+        stream.AniworldVerificationRequired("internal verification detail"),
+        RuntimeError("internal provider detail"),
+    ])
+    monkeypatch.setattr(stream, "resolve_provider", resolve)
+    client = as_user("user")
+    url = f"/api/stream/{route}"
+    body = {"episode_url": "https://aniworld.to/example"}
+
+    response = client.post(url, json=body)
+    assert response.status_code == 409
+    assert response.json == {"error": "Complete verification in AniWorld's player.",
+                             "code": "aniworld_verification"}
+
+    response = client.post(url, json=body)
+    assert response.status_code == 502
+    assert response.json == {"error": "Stream konnte nicht aufgelöst werden"}
 
 
 @pytest.mark.parametrize("host", ["127.0.0.1", "10.0.0.5", "192.168.1.2", "::1"])

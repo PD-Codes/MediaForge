@@ -2557,3 +2557,62 @@ def solve_sto_modal(episode_url: str, provider_name: str, language_label: str,
                     pass
             with _active_sessions_lock:
                 _active_sessions.pop(queue_id, None)
+
+
+def verify_aniworld_player(url, provider, language_id):
+    """Wait for the user to verify AniWorld's player and return its hoster."""
+    from contextlib import closing
+    from patchright.sync_api import sync_playwright
+    from ..config import chromium_dns_args
+    from ..mirrors import site_for_url
+
+    queue_id = getattr(_local, "queue_id", None)
+    session = CaptchaSession() if queue_id is not None else None
+    if session is not None:
+        with _active_sessions_lock:
+            _active_sessions[queue_id] = session
+
+    try:
+        _raise_if_cancelled()
+        _require_display()
+        if session is not None and _on_captcha_start:
+            _on_captcha_start(queue_id, url)
+        with sync_playwright() as playwright, closing(playwright.chromium.launch(
+            headless=False, args=chromium_dns_args(),
+        )) as browser:
+            page = browser.new_page()
+            page.goto(url, wait_until="domcontentloaded")
+            # Select the requested host in AniWorld's player. Verification stays in its UI.
+            page.evaluate("""([name, id]) => {
+                const button = [...document.querySelectorAll('.hb-host-item')].find(
+                    el => el.dataset.providerName === name && el.dataset.languageId === id);
+                if (!button) throw new Error('AniWorld hoster is unavailable');
+                const player = document.getElementById('player-iframe');
+                if (player.getAttribute('src') === button.dataset.playUrl) return;
+                const track = [...document.querySelectorAll('.hb-lang-item')].find(
+                    el => el.dataset.trackKey === button.dataset.trackKey);
+                if (track && track.getAttribute('aria-pressed') !== 'true') track.click();
+                if (player.getAttribute('src') !== button.dataset.playUrl) button.click();
+            }""", [provider, language_id])
+
+            deadline = _time.monotonic() + _captcha_timeout(90)
+            while _time.monotonic() < deadline and not page.is_closed():
+                _raise_if_cancelled()
+                frame = page.frame(name="player-iframe")
+                hoster = frame.url if frame else ""
+                if (hoster.startswith("https://") and site_for_url(hoster) != "aniworld"
+                        and not _is_captcha_infra_url(hoster)):
+                    return hoster
+                if session is not None:
+                    session._store_screenshot(page.screenshot(type="jpeg", quality=65))
+                    while not session._click_queue.empty():
+                        page.mouse.click(*session._click_queue.get_nowait())
+                page.wait_for_timeout(500)
+    except CaptchaCancelled:
+        raise RuntimeError("Download cancelled") from None
+    finally:
+        if session is not None:
+            with _active_sessions_lock:
+                _active_sessions.pop(queue_id, None)
+            if _on_captcha_end:
+                _on_captcha_end(queue_id)

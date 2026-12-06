@@ -2,14 +2,17 @@ import os
 import re
 from collections import defaultdict
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
+
+from bs4 import BeautifulSoup
 
 from ...config import (
     MEDIAFORGE_EPISODE_PATTERN,
     GLOBAL_SESSION,
     LANG_KEY_MAP,
-    LANG_LABELS,
+    INVERSE_LANG_LABELS,
     NAMING_TEMPLATE,
+    aniworld_saved_url,
     logger,
 )
 from ..common.page_cache import fetch_page
@@ -107,6 +110,10 @@ def parse_absolute_episode_number(*titles):
 
 
 
+class AniworldVerificationRequired(ValueError):
+    """AniWorld's player requires verification before returning the hoster."""
+
+
 class AniworldEpisode:
     """
     Represents a single episode (or movie entry) of an AniWorld anime series.
@@ -182,13 +189,16 @@ class AniworldEpisode:
         selected_path=None,
         selected_language=None,
         selected_provider=None,
+        listed_languages=None,
     ):
         if not self.is_valid_aniworld_episode_url(url):
             raise ValueError(f"Invalid AniWorld episode URL: {url}")
 
-        self.url = url
+        self.url = aniworld_saved_url(url)
         self._series = series
         self._season = season
+        self.listed_languages = listed_languages or []
+        self.interactive_verification = False
 
         self.__title_de = title_de
         self.__title_en = title_en
@@ -242,7 +252,7 @@ class AniworldEpisode:
     def redirect_url(self):
         """The AniWorld /redirect/<id> URL for the selected language+provider pair."""
         if self.__redirect_url is None:
-            link = self.provider_link(self.__get_language(), self.selected_provider)
+            link = self.provider_link()
             if link is None:
                 raise ValueError(
                     f"Language '{self.selected_language}' with provider "
@@ -256,12 +266,25 @@ class AniworldEpisode:
     def provider_url(self):
         """Follow the redirect_url to the actual hoster page (e.g. voe.sx/e/...)."""
         if self.__provider_url is None:
+            from ...mirrors import site_for_url
+
             resp = GLOBAL_SESSION.get(self.redirect_url)
-            if resp.status_code == 404:
-                raise ValueError(
-                    f"Provider source not found (HTTP 404): {self.redirect_url}"
-                )
-            self.__provider_url = resp.url
+            if resp.status_code >= 400:
+                raise ValueError(f"AniWorld hoster link failed (HTTP {resp.status_code})")
+            hoster = resp.url
+            if site_for_url(hoster) == "aniworld":
+                if "frameBridge" not in resp.text:
+                    raise ValueError(f"AniWorld did not return a hoster for {self.url}")
+                from ...playwright import captcha
+
+                hoster = None
+                if self.interactive_verification or getattr(captcha._local, "queue_id", None) is not None:
+                    hoster = captcha.verify_aniworld_player(
+                        self._current_url, self.selected_provider, INVERSE_LANG_LABELS[self.selected_language],
+                    )
+                if not hoster:
+                    raise AniworldVerificationRequired("Complete verification in AniWorld's player.")
+            self.__provider_url = hoster
         return self.__provider_url
 
     @property
@@ -439,11 +462,19 @@ class AniworldEpisode:
         return self._series
 
     @property
+    def _current_url(self):
+        url = self.url.replace("/anime/stream/", "/anime/", 1)
+        return url.replace("/filme/film-", "/staffel-0/episode-", 1)
+
+    @property
     def _html(self):
         if self.__html is None:
             logger.debug(f"fetching ({self.url})...")
             # Shared for a short while across episode objects (see page_cache).
             resp = fetch_page(GLOBAL_SESSION, self.url)
+            if resp.status_code == 404 and self.is_movie:
+                # The legacy film URL no longer redirects to the season-zero episode.
+                resp = fetch_page(GLOBAL_SESSION, self._current_url)
             self.__html = resp.text
         return self.__html
 
@@ -648,7 +679,7 @@ class AniworldEpisode:
             return None
 
         german_match = re.search(
-            r'<span[^>]*class="episodeGermanTitle"[^>]*>([^<]*)', html
+            r'<span[^>]*class="(?:episodeGermanTitle|episode-title__main)"[^>]*>([^<]*)', html
         )
 
         if german_match:
@@ -668,9 +699,8 @@ class AniworldEpisode:
         if not html:
             return None
 
-        # Look for specific English title class
         english_match = re.search(
-            r'<small[^>]*class="episodeEnglishTitle"[^>]*>([^<]*)', html
+            r'<(?:small|span)[^>]*class="(?:episodeEnglishTitle|episode-title__alt)"[^>]*>([^<]*)', html
         )
         if english_match:
             return english_match.group(1).strip()
@@ -682,14 +712,16 @@ class AniworldEpisode:
         Get the provider URL for a given language and provider name.
 
         Args:
-            language: tuple (Audio, Subtitles). Defaults to self.selected_language.
+            language: tuple (Audio, Subtitles). Defaults to the selected language pair.
             provider: str, provider name. Defaults to self.selected_provider.
 
         Returns:
             str URL if found, else None
         """
         if language is None:
-            language = self.selected_language
+            language = self.__get_language()
+        if language is None:
+            return None
         if provider is None:
             provider = self.selected_provider
 
@@ -714,13 +746,7 @@ class AniworldEpisode:
     def __get_language(self):
         """Map the currently selected UI language label (e.g. "German Dub") back
         to its LANG_KEY_MAP key, used to build redirect_url."""
-        # Look up the key in LANG_LABELS by value
-        key = next(
-            (k for k, v in LANG_LABELS.items() if v == self.selected_language), None
-        )
-        if key is None:
-            return "Unknown"
-        return LANG_KEY_MAP[key]
+        return LANG_KEY_MAP.get(INVERSE_LANG_LABELS.get(self.selected_language))
 
     # Episode actions are implemented in mediaforge.models.common.common
     download = episode_download
@@ -846,6 +872,18 @@ class AniworldEpisode:
 
         result = defaultdict(dict)
 
+        html = self._html
+        if "data-play-url" in html:
+            page = BeautifulSoup(html, "html.parser")
+            for button in page.select(".hb-host-item[data-play-url][data-provider-name][data-language-id]"):
+                language = LANG_KEY_MAP.get(button["data-language-id"])
+                provider = button["data-provider-name"]
+                path = button["data-play-url"]
+                if language and provider and provider != "Anbieter" and path.startswith("/r?t="):
+                    result[language][provider] = urljoin(self.url, path)
+            if result:
+                return dict(result)
+
         # Pattern to find <li data-lang-key="...">...</li>
         li_pattern = re.compile(
             r'<li\s+[^>]*data-lang-key="(?P<key>\d+)"[^>]*>(?P<content>.*?)</li>',
@@ -858,7 +896,7 @@ class AniworldEpisode:
             r'<a\s+[^>]*class="watchEpisode"[^>]*href="([^"]+)"', re.DOTALL
         )
 
-        for match in li_pattern.finditer(self._html):
+        for match in li_pattern.finditer(html):
             lang_key = match.group("key")
             if lang_key not in LANG_KEY_MAP:
                 continue
@@ -894,8 +932,7 @@ class AniworldEpisode:
         Returns:
             bool: True if the URL matches the movie pattern, otherwise False.
         """
-        pattern = r"^https://aniworld\.to/anime/stream/[^/]+/filme/film-\d+/?$"
-        return re.match(pattern, self.url) is not None
+        return self.url.rsplit("/", 2)[1] == "filme"
 
     def __extract_skip_times(self):
         """Fetch AniSkip op/ed intervals for this episode via the MAL id resolved

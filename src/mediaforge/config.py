@@ -1247,12 +1247,12 @@ INVERSE_LANG_LABELS = {v: k for k, v in LANG_LABELS.items()}
 
 
 MEDIAFORGE_SERIES_PATTERN = re.compile(
-    r"^https?://(www\.)?aniworld\.to/anime/stream/[a-zA-Z0-9\-]+/?$", re.IGNORECASE
+    r"^https?://(www\.)?aniworld\.to/anime/(?:stream/)?[a-zA-Z0-9\-]+/?$", re.IGNORECASE
 )
 
 # series slug + (/staffel-N or /filme)
 MEDIAFORGE_SEASON_PATTERN = re.compile(
-    r"^https?://(www\.)?aniworld\.to/anime/stream/"
+    r"^https?://(www\.)?aniworld\.to/anime/(?:stream/)?"
     r"[a-zA-Z0-9\-]+/"
     r"(staffel-\d+|filme)"
     r"/?$",
@@ -1260,13 +1260,34 @@ MEDIAFORGE_SEASON_PATTERN = re.compile(
 )
 
 MEDIAFORGE_EPISODE_PATTERN = re.compile(
-    r"^https?://(www\.)?aniworld\.to/anime/stream/"
+    r"^https?://(www\.)?aniworld\.to/anime/(?:stream/)?"
     r"[a-zA-Z0-9\-]+/"  # series slug
     r"(staffel-\d+/episode-\d+|"  # season/episode
     r"filme/film-\d+)"  # movie/film
     r"/?$",
     re.IGNORECASE,
 )
+
+
+def aniworld_saved_path(path):
+    """Keep the URL keys already stored by the catalogue, queue and Auto-Sync."""
+    path = re.sub(r"^/anime/(?!stream/)", "/anime/stream/", path.rstrip("/"))
+    return re.sub(
+        r"/staffel-0(?:/episode-(\d+))?$",
+        lambda match: "/filme" + (f"/film-{match[1]}" if match[1] else ""),
+        path,
+    )
+
+
+def aniworld_saved_url(url):
+    url = url.strip()
+    if any(pattern.fullmatch(url) for pattern in (
+        MEDIAFORGE_SERIES_PATTERN, MEDIAFORGE_SEASON_PATTERN, MEDIAFORGE_EPISODE_PATTERN,
+    )):
+        parsed = _urlparse(url)
+        return parsed._replace(path=aniworld_saved_path(parsed.path)).geturl()
+    return url
+
 
 SERIENSTREAM_SERIES_PATTERN = re.compile(
     r"^https?://(www\.)?(serienstream|s)\.to/serie/[a-zA-Z0-9\-]+/?$", re.IGNORECASE

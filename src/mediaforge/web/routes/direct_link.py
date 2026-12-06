@@ -235,7 +235,7 @@ def register_direct_link_routes(app):
         if site:
             host = canonical_host(site)
             if host:
-                url = map_url(url, host)
+                url = normalize_url(map_url(url, host))
 
         try:
             provider = resolve_provider(url)

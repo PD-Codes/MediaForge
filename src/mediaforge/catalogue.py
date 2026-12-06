@@ -33,6 +33,7 @@ from __future__ import annotations
 import re
 from html import unescape
 
+from .config import aniworld_saved_path
 from .logger import get_logger
 
 logger = get_logger(__name__)
@@ -51,7 +52,8 @@ MAX_ENTRIES = 50_000
 # AniWorld: <li><a data-alternative-title="..." href="/anime/stream/<slug>"
 #               title="... Stream anschauen"> Title</a></li>
 _ANIWORLD_ITEM_RE = re.compile(
-    r'<li>\s*<a\b(?P<attrs>[^>]*?)href="(?P<href>/anime/stream/[^"#?]+)"[^>]*>'
+    r'<li\b(?P<item>[^>]*)>\s*<a\b(?P<attrs>[^>]*?)'
+    r'href="(?P<href>/anime/(?:stream/)?[a-z0-9-]+/?)"[^>]*>'
     r'(?P<title>[^<]*)</a>\s*</li>',
     re.IGNORECASE,
 )
@@ -85,11 +87,14 @@ def _entry(title, path, base_url, alt=""):
 
 
 def parse_aniworld_catalogue(html, base_url):
-    """[{title, url, alt}] from AniWorld's /animes-alphabet page."""
+    """[{title, url, alt}] from AniWorld's catalogue."""
     out, seen = [], set()
     for m in _ANIWORLD_ITEM_RE.finditer(html or ""):
-        alt_m = _ALT_TITLE_RE.search(m.group("attrs") or "")
-        entry = _entry(m.group("title"), m.group("href"), base_url,
+        path = m.group("href")
+        alt_m = _ALT_TITLE_RE.search(m.group("attrs")) or _DATA_SEARCH_RE.search(m.group("item"))
+        if not alt_m and not path.startswith("/anime/stream/"):
+            continue
+        entry = _entry(m.group("title"), aniworld_saved_path(path), base_url,
                        alt_m.group(1) if alt_m else "")
         if entry and entry["url"] not in seen:
             seen.add(entry["url"])

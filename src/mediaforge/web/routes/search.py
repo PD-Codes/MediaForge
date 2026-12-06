@@ -6,6 +6,7 @@ Extracted from create_app as a plain route-registration function
 
 from ...config import LANG_LABELS
 from ...config import MEDIAFORGE_CONFIG_DIR
+from ...config import aniworld_saved_url
 from ...config import check_redirect_available
 from ...config import probe_redirect
 from ...providers import resolve_provider
@@ -1862,7 +1863,7 @@ def register_search_routes(app):
         autosync_filter.js, and seerr.js, to populate the episode list
         once a season is selected.
         """
-        url = request.args.get("url", "").strip()
+        url = aniworld_saved_url(request.args.get("url", ""))
         if not url:
             return jsonify({"error": "url is required"}), 400
 
@@ -2248,7 +2249,7 @@ def register_search_routes(app):
                         "title_de": getattr(ep, "title_de", ""),
                         "title_en": getattr(ep, "title_en", ""),
                         "downloaded": downloaded,
-                        "languages": ep_languages.get(ep.url, []),
+                        "languages": ep_languages.get(ep.url, getattr(ep, "listed_languages", [])),
                     }
                 )
             return jsonify(
