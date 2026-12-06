@@ -744,3 +744,56 @@ body.mf-select-mode .seerr-row,
   color: var(--accent);
   margin-bottom: 1px;
 }
+
+/* ===== Auto-download: admin toolbar switch + per-request status pill ===== */
+.seerr-auto-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.8rem;
+  font-weight: 500;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+.seerr-auto-switch[hidden] { display: none; }
+
+.seerr-auto-pill {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--text-secondary);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  cursor: default;
+}
+.seerr-auto-pill.seerr-status-available,
+.seerr-auto-pill--queued,
+.seerr-auto-pill--autosync {
+  color: var(--success);
+  background: var(--success-bg);
+  border-color: transparent;
+}
+.seerr-auto-pill--ambiguous {
+  color: var(--warning);
+  background: var(--warning-bg);
+  border-color: transparent;
+}
+.seerr-auto-pill--error {
+  color: var(--error);
+  background: var(--error-bg);
+  border-color: transparent;
+}
+/* Own line below the foot on poster cards, inline in the meta line of rows. */
+.mf-poster-card .seerr-auto-pill { margin-top: 6px; align-self: flex-start; }
+.seerr-row .seerr-auto-pill { margin-left: 6px; }
+
+@media (max-width: 640px) {
+  /* Let the quick switch wrap onto its own line instead of overflowing. */
+  .seerr-auto-switch { flex: 1 1 100%; }
+}

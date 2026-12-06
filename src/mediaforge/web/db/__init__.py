@@ -230,11 +230,18 @@ from .favourites import (  # noqa: F401
     remove_favourites_bulk,
 )
 from .seerr import (  # noqa: F401
+    _CREATE_SEERR_AUTO_TABLE,
     _CREATE_SEERR_HIDDEN_TABLE,
+    _SEERR_AUTO_FIELDS,
     get_hidden_seerr_request_ids,
     get_hidden_seerr_requests,
+    get_seerr_auto_states,
     hide_seerr_request,
+    init_seerr_auto_db,
     init_seerr_hidden_db,
+    prune_seerr_auto_states,
+    save_seerr_auto_state,
+    seerr_auto_state_counts,
     unhide_seerr_request,
 )
 from .audio_tracks import (  # noqa: F401

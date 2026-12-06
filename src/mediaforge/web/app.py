@@ -28,6 +28,7 @@ from .db import (
     set_captcha_url,
     init_autosync_db,
     init_favourites_db,
+    init_seerr_auto_db,
     init_seerr_hidden_db,
     init_custom_paths_db,
     init_language_groups_db,
@@ -841,6 +842,7 @@ def create_app(auth_enabled=True, sso_enabled=False, force_sso=False):
     init_autosync_db()
     init_favourites_db()
     init_seerr_hidden_db()
+    init_seerr_auto_db()
     init_library_db()
     init_audio_track_db()
     init_media_ignored_db()
@@ -1130,6 +1132,9 @@ def create_app(auth_enabled=True, sso_enabled=False, force_sso=False):
         _ensure_upscale_worker()
         _ensure_encoding_worker()
         _ensure_tmdb_keywords_sync_worker()
+        # Seerr auto-download: idles itself while switched off (web/seerr_auto.py).
+        from . import seerr_auto as _seerr_auto
+        _seerr_auto.start()
         # The stall watchdog runs in the process that owns the workers, and
         # only there: two processes both deciding to restart the same worker
         # would race, and the loser would restart the winner's fresh thread.

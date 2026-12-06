@@ -12782,3 +12782,47 @@ msgstr "Anzeigename"
 #: src/mediaforge/web/templates/integrations.html
 msgid "Metadata"
 msgstr "Metadaten"
+
+#: src/mediaforge/web/templates/integrations.html
+msgid "Automatic downloads"
+msgstr "Automatische Downloads"
+
+#: src/mediaforge/web/templates/integrations.html
+msgid "MediaForge regularly checks open Seerr requests, searches for each title by name on AniWorld and SerienStream and verifies every hit via its IMDb ID. If exactly one hit is confirmed, the download starts and the request is approved in Seerr. Movies are only found as anime movies on AniWorld, because other movie sites do not provide an ID. Language and hoster come from the global defaults."
+msgstr "MediaForge prüft regelmäßig offene Seerr-Requests, sucht jeden Titel per Namen auf AniWorld und SerienStream und verifiziert jeden Treffer über die IMDb-ID. Wird genau ein Treffer bestätigt, startet der Download und der Request wird in Seerr genehmigt. Filme werden nur als Anime-Filme auf AniWorld gefunden, da andere Filmseiten keine ID liefern. Sprache und Hoster stammen aus den globalen Standards."
+
+#: src/mediaforge/web/templates/integrations.html
+msgid "Seerr is not connected yet. Save the Seerr URL and API key above first."
+msgstr "Seerr ist noch nicht verbunden. Speichere zuerst die Seerr-URL und den API-Key oben."
+
+#: src/mediaforge/web/templates/integrations.html
+msgid "Download Seerr requests automatically"
+msgstr "Seerr-Requests automatisch herunterladen"
+
+#: src/mediaforge/web/templates/integrations.html
+msgid "Check every"
+msgstr "Prüfen alle"
+
+#: src/mediaforge/web/templates/integrations.html
+msgid "Include season 0 (specials, films of a series)"
+msgstr "Staffel 0 einbeziehen (Specials, Filme einer Serie)"
+
+#: src/mediaforge/web/templates/integrations.html
+msgid "Download path per source"
+msgstr "Downloadpfad pro Quelle"
+
+#: src/mediaforge/web/templates/settings.html
+msgid "Seerr auto-download"
+msgstr "Seerr-Auto-Download"
+
+#: src/mediaforge/web/templates/seerr.html
+msgid "Download open requests automatically"
+msgstr "Offene Requests automatisch herunterladen"
+
+#: src/mediaforge/web/templates/seerr.html
+msgid "Auto"
+msgstr "Auto"
+
+#: src/mediaforge/web/templates/integrations.html
+msgid "Sources not used"
+msgstr "Nicht genutzte Quellen"

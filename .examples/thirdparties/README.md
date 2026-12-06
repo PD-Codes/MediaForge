@@ -2730,3 +2730,30 @@ per `item_id`); all of them run. Removed automatically on disable/uninstall.
 See **`example_hooks/`** for a complete, offline-safe reference that
 registers one notification channel and one `on_completed` event hook
 (both just log — safe to enable, no network calls).
+
+### `on_seerr_auto` — a Seerr request was taken over automatically
+
+Fired by the Seerr auto-download (`web/seerr_auto.py`, switched on under
+Integrations → Seerr) once it has verified a request by its IMDb ID and the
+download is under way. It is a hook-only event: it goes through
+`fire_event_hooks()` directly, not through `notify_all()`, so notification
+channels do not see it. Register it like any other event:
+
+```python
+register_event_hook("my_hooks", "on_seerr_auto", _on_seerr_auto)
+```
+
+| argument | meaning |
+| --- | --- |
+| `title` | the title as Seerr shows it |
+| `body` | a ready-made one-line message (DE/EN) |
+| `event` | `"on_seerr_auto"` |
+| `status` | `"queued"` (downloads queued, nothing left to follow) or `"autosync"` (an Auto-Sync job follows the series) |
+| `is_movie` | `True` for a movie request |
+| `request_id` | the Seerr request id |
+| `tmdb_id` | the request's TMDB id |
+| `source` | the source it was found on (`"aniworld"`, `"sto"`) |
+| `url` | the series/film page it is downloaded from |
+
+`username` is always `None`. The same forward-compatibility rule applies:
+declare only the arguments you need, or `**kwargs`.

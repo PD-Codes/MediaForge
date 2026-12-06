@@ -107,11 +107,257 @@ async function saveSeerrSettings() {
       // Configuration may have changed — re-evaluate the calendar Seerr sub-option
       window._seerrConfigured = _seerrIsConfigured();
       if (typeof _applyCalendarSeerrState === "function") _applyCalendarSeerrState();
+      if (typeof loadSeerrAuto === "function") loadSeerrAuto();
     } else {
       showToast(data.error || t("Fehler beim Speichern", "Could not save"));
     }
   } catch (e) {
     showToast(t("Fehler: " + e.message, "Error: " + e.message));
+  }
+}
+
+// ===== Seerr auto-download =====
+var _seerrAutoData = null;
+
+// Map API error codes to readable DE/EN texts.
+function _seerrAutoError(code) {
+  switch (code) {
+    case "invalid_interval":
+      return t("Ungültiges Intervall (5 bis 1440 Minuten).", "Invalid interval (5 to 1440 minutes).");
+    case "invalid_paths":
+      return t("Ungültiger Downloadpfad.", "Invalid download path.");
+    case "invalid_payload":
+      return t("Ungültige Eingabe.", "Invalid input.");
+    case "forbidden":
+      return t("Nur für Administratoren.", "Administrators only.");
+    case "disabled":
+      return t("Der automatische Download ist ausgeschaltet.", "Automatic download is turned off.");
+    case "not_configured":
+      return t("Seerr ist nicht verbunden.", "Seerr is not connected.");
+    default:
+      return code || t("Unbekannter Fehler", "Unknown error");
+  }
+}
+
+function _seerrAutoFmtTime(iso) {
+  if (!iso) return "–";
+  // The backend sends UTC; treat a missing zone designator as UTC.
+  const s = /([zZ]|[+-]\d\d:?\d\d)$/.test(iso) ? iso : iso + "Z";
+  const d = new Date(s);
+  if (isNaN(d.getTime())) return "–";
+  return d.toLocaleString(window.__LANG === "de" ? "de-DE" : "en-US", {
+    dateStyle: "medium", timeStyle: "short",
+  });
+}
+
+function _seerrAutoBuildSelect(sourceId, kind, data) {
+  const sel = document.createElement("select");
+  sel.className = "integ-select";
+  sel.dataset.source = sourceId;
+  sel.dataset.kind = kind;
+  const def = document.createElement("option");
+  def.value = "";
+  def.textContent = t("Standard-Downloadpfad", "Default download path");
+  sel.appendChild(def);
+  (data.custom_paths || []).forEach(function (cp) {
+    const o = document.createElement("option");
+    o.value = String(cp.id);
+    o.textContent = cp.name;
+    o.title = cp.path || "";
+    sel.appendChild(o);
+  });
+  const cur = ((data.paths || {})[sourceId] || {})[kind];
+  sel.value = cur === null || cur === undefined ? "" : String(cur);
+  // A stored id that no longer exists falls back to the default entry.
+  if (sel.value !== (cur === null || cur === undefined ? "" : String(cur))) sel.value = "";
+  return sel;
+}
+
+function _seerrAutoRender(data) {
+  _seerrAutoData = data;
+  const en = document.getElementById("seerrAutoEnabled");
+  const iv = document.getElementById("seerrAutoInterval");
+  const sp = document.getElementById("seerrAutoSpecials");
+  if (en) en.checked = !!data.enabled;
+  if (iv) iv.value = data.interval_minutes;
+  if (sp) sp.checked = !!data.include_specials;
+
+  const warn = document.getElementById("seerrAutoNotConfigured");
+  if (warn) warn.hidden = !!data.configured;
+
+  const body = document.getElementById("seerrAutoPathsBody");
+  if (body) {
+    body.textContent = "";
+    (data.sources || []).forEach(function (src) {
+      const tr = document.createElement("tr");
+      const th = document.createElement("td");
+      th.dataset.label = t("Quelle", "Source");
+      th.className = "integ-auto-source";
+      th.textContent = src.label;
+      tr.appendChild(th);
+      [["series", t("Serien", "Series")], ["movies", t("Filme", "Movies")]].forEach(function (k) {
+        const td = document.createElement("td");
+        td.dataset.label = k[1];
+        if (src[k[0]]) td.appendChild(_seerrAutoBuildSelect(src.id, k[0], data));
+        else td.textContent = "—";
+        tr.appendChild(td);
+      });
+      body.appendChild(tr);
+    });
+  }
+  _seerrAutoRenderExcluded(data);
+  _seerrAutoRenderStatus(data);
+}
+
+// Why a source is not used (codes from seerr_auto._EXCLUDED_REASONS).
+function _seerrAutoReason(code) {
+  switch (code) {
+    case "no_id_since_redesign":
+      return t("liefert seit dem Seitenumbau keine IMDb-ID mehr, Treffer sind nicht prüfbar",
+               "no longer provides an IMDb ID since its redesign, hits cannot be verified");
+    case "title_lookup_only":
+      return t("die ID stammt nur aus einer Titelsuche, nicht von der Seite selbst",
+               "its ID only comes from a title lookup, not from the site itself");
+    case "adult":
+      return t("Adult-Quelle, wird nie automatisch genutzt", "adult source, never used automatically");
+    case "module":
+      return t("Quelle aus einem Modul, ob sie eine ID liefert, ist nicht bekannt",
+               "module source, whether it provides an ID is unknown");
+    default:
+      return t("liefert keine IMDb-ID, Treffer sind nicht prüfbar",
+               "provides no IMDb ID, hits cannot be verified");
+  }
+}
+
+function _seerrAutoRenderExcluded(data) {
+  const list = document.getElementById("seerrAutoExcluded");
+  if (!list) return;
+  list.textContent = "";
+  (data.excluded_sources || []).forEach(function (src) {
+    const li = document.createElement("li");
+    const name = document.createElement("strong");
+    name.textContent = src.label;
+    li.appendChild(name);
+    li.appendChild(document.createTextNode(" – " + _seerrAutoReason(src.reason)));
+    list.appendChild(li);
+  });
+}
+
+async function refreshSeerrAutoStatus() {
+  try {
+    const resp = await fetch("/api/seerr/auto");
+    if (!resp.ok) return;
+    _seerrAutoRenderStatus(await resp.json());
+  } catch (e) {
+    /* the next manual reload shows it */
+  }
+}
+
+function _seerrAutoRenderStatus(data) {
+  const box = document.getElementById("seerrAutoStatus");
+  if (!box) return;
+  const st = data.status || {};
+  const c = st.counts || {};
+  const parts = [];
+  parts.push(data.enabled ? t("An", "On") : t("Aus", "Off"));
+  if (st.busy) parts.push(t("läuft gerade", "running now"));
+  parts.push(t("Letzter Lauf: ", "Last run: ") + _seerrAutoFmtTime(st.last_run));
+  parts.push(t("Nächster Lauf: ", "Next run: ") + _seerrAutoFmtTime(st.next_run));
+  const counts = [
+    t("Übernommen: ", "Accepted: ") + ((c.queued || 0) + (c.autosync || 0)),
+    t("Kein Treffer: ", "No match: ") + (c.no_match || 0),
+    t("Mehrdeutig: ", "Ambiguous: ") + (c.ambiguous || 0),
+    t("Keine ID: ", "No ID: ") + (c.no_id || 0),
+    t("Fehler: ", "Errors: ") + (c.error || 0),
+  ];
+  box.textContent = "";
+  [parts.join(" · "), counts.join(" · ")].forEach(function (line) {
+    const d = document.createElement("div");
+    d.textContent = line;
+    box.appendChild(d);
+  });
+  if (st.last_error) {
+    const e = document.createElement("div");
+    e.className = "integ-auto-error";
+    e.textContent = t("Letzter Fehler: ", "Last error: ") + st.last_error;
+    box.appendChild(e);
+  }
+}
+
+async function loadSeerrAuto() {
+  const section = document.getElementById("seerrAutoSection");
+  if (!section) return;
+  try {
+    const resp = await fetch("/api/seerr/auto");
+    if (resp.status === 403) { section.hidden = true; return; }
+    const data = await resp.json();
+    if (!resp.ok) {
+      showToast(_seerrAutoError(data.error));
+      return;
+    }
+    _seerrAutoRender(data);
+  } catch (e) {
+    showToast(t("Fehler: ", "Error: ") + e.message);
+  }
+}
+
+function _seerrAutoCollect() {
+  const paths = {};
+  document.querySelectorAll("#seerrAutoPathsBody select").forEach(function (sel) {
+    const src = sel.dataset.source;
+    if (!paths[src]) paths[src] = {};
+    paths[src][sel.dataset.kind] = sel.value === "" ? null : parseInt(sel.value, 10);
+  });
+  return {
+    enabled: !!document.getElementById("seerrAutoEnabled")?.checked,
+    interval_minutes: parseInt(document.getElementById("seerrAutoInterval")?.value, 10),
+    include_specials: !!document.getElementById("seerrAutoSpecials")?.checked,
+    paths: paths,
+  };
+}
+
+async function saveSeerrAuto() {
+  const payload = _seerrAutoCollect();
+  if (!(payload.interval_minutes >= 5 && payload.interval_minutes <= 1440)) {
+    showToast(_seerrAutoError("invalid_interval"));
+    return;
+  }
+  try {
+    const resp = await fetch("/api/seerr/auto", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      showToast(_seerrAutoError(data.error));
+      return;
+    }
+    _seerrAutoRender(data);
+    showToast(t("Automatische Downloads gespeichert", "Automatic downloads saved"));
+  } catch (e) {
+    showToast(t("Fehler: ", "Error: ") + e.message);
+  }
+}
+
+async function runSeerrAuto() {
+  const btn = document.getElementById("seerrAutoRunBtn");
+  if (btn) btn.disabled = true;
+  try {
+    const resp = await fetch("/api/seerr/auto/run", { method: "POST" });
+    const data = await resp.json().catch(function () { return {}; });
+    if (!resp.ok) {
+      showToast(_seerrAutoError(data.error));
+      return;
+    }
+    showToast(t("Prüfung gestartet", "Check started"));
+    // Give the run a moment, then refresh the status line only: reloading the
+    // whole section would throw away edits that are not saved yet.
+    setTimeout(refreshSeerrAutoStatus, 3000);
+  } catch (e) {
+    showToast(t("Fehler: ", "Error: ") + e.message);
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -702,6 +948,7 @@ async function saveUptimeSettings(reload) {
 document.addEventListener("DOMContentLoaded", () => {
 
   loadIntegrations();
+  loadSeerrAuto();
   loadSyncplaySettings();
   loadUptimeSettings();
   loadCineinfoSettings();

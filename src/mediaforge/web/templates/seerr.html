@@ -135,6 +135,14 @@
           <path d="M3.51 9a9 9 0 0114.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0020.49 15"/>
         </svg>
       </button>
+
+      <!-- Admin-only quick switch for the Seerr auto-download feature.
+           Revealed by seerr.js when window.seerrCanDecline is true. -->
+      <label class="seerr-auto-switch" id="seerrAutoSwitch" for="seerrAutoToggle" hidden
+             title="{{ _('Download open requests automatically') }}">
+        <input type="checkbox" class="chb-main" id="seerrAutoToggle" />
+        <span>{{ _('Auto') }}</span>
+      </label>
     </div>
   </div>
 

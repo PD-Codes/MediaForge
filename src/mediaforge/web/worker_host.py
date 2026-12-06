@@ -65,6 +65,7 @@ _WORKERS: dict[str, str] = {
     "upscale":       "mediaforge.web.upscale_worker:_ensure_upscale_worker",
     "autosync":      "mediaforge.web.autosync_worker:_ensure_autosync_worker",
     "tmdb_keywords": "mediaforge.web.tmdb_keywords_sync:_ensure_tmdb_keywords_sync_worker",
+    "seerr_auto":    "mediaforge.web.seerr_auto:start",
 }
 
 DEFAULT_WORKERS = tuple(_WORKERS)
@@ -222,12 +223,12 @@ def _init_tables() -> None:
     from .db import (init_app_settings_db, init_autosync_db, init_custom_paths_db,
                      init_download_history_db, init_encoding_queue_db,
                      init_language_groups_db, init_library_db, init_notification_db,
-                     init_queue_db, init_upscale_queue_db)
+                     init_queue_db, init_seerr_auto_db, init_upscale_queue_db)
 
     for init in (init_app_settings_db, init_queue_db, init_custom_paths_db,
                  init_language_groups_db, init_autosync_db, init_download_history_db,
                  init_library_db, init_notification_db, init_upscale_queue_db,
-                 init_encoding_queue_db):
+                 init_encoding_queue_db, init_seerr_auto_db):
         try:
             init()
         except Exception as exc:

@@ -144,6 +144,59 @@
         <button onclick="saveSeerrSettings()">{{ _('Save') }}</button>
       </div>
     </div>
+    <div class="settings-section" id="seerrAutoSection">
+      <h2>{{ _('Automatic downloads') }}</h2>
+      <div class="settings-hint integ-hint-border">
+        {{ _('MediaForge regularly checks open Seerr requests, searches for each title by name on AniWorld and SerienStream and verifies every hit via its IMDb ID. If exactly one hit is confirmed, the download starts and the request is approved in Seerr. Movies are only found as anime movies on AniWorld, because other movie sites do not provide an ID. Language and hoster come from the global defaults.') }}
+      </div>
+      <div class="settings-hint" id="seerrAutoNotConfigured" hidden>
+        {{ _('Seerr is not connected yet. Save the Seerr URL and API key above first.') }}
+      </div>
+
+      <label class="settings-checkbox-row" for="seerrAutoEnabled">
+        <input type="checkbox" class="chb-main" id="seerrAutoEnabled" />
+        <span>{{ _('Download Seerr requests automatically') }}</span>
+      </label>
+
+      <div class="settings-row">
+        <div class="settings-row-left">
+          <div class="settings-row-label">{{ _('Check every') }}</div>
+        </div>
+        <div class="settings-row-right">
+          <div class="uptime-num-field">
+            <input type="number" id="seerrAutoInterval" class="integ-num" min="5" max="1440" step="1" />
+            <span class="uptime-num-unit">{{ _('min') }}</span>
+          </div>
+        </div>
+      </div>
+
+      <label class="settings-checkbox-row" for="seerrAutoSpecials">
+        <input type="checkbox" class="chb-main" id="seerrAutoSpecials" />
+        <span>{{ _('Include season 0 (specials, films of a series)') }}</span>
+      </label>
+
+      <h3 class="integ-auto-subtitle">{{ _('Download path per source') }}</h3>
+      <table class="integ-auto-table" id="seerrAutoPaths">
+        <thead>
+          <tr>
+            <th>{{ _('Source') }}</th>
+            <th>{{ _('Series') }}</th>
+            <th>{{ _('Movies') }}</th>
+          </tr>
+        </thead>
+        <tbody id="seerrAutoPathsBody"></tbody>
+      </table>
+
+      <h3 class="integ-auto-subtitle">{{ _('Sources not used') }}</h3>
+      <ul class="integ-auto-excluded" id="seerrAutoExcluded"></ul>
+
+      <div class="integ-auto-actions">
+        <button type="button" onclick="saveSeerrAuto()">{{ _('Save') }}</button>
+        <button type="button" class="btn btn-secondary" id="seerrAutoRunBtn" onclick="runSeerrAuto()">{{ _('Check now') }}</button>
+      </div>
+
+      <div class="integ-auto-status" id="seerrAutoStatus" aria-live="polite"></div>
+    </div>
     {# Extensions attaching to this existing tab (settings_host="integrations",
        settings_tab="seerr") — see register_thirdparty() in registry.py. #}
     {% for card in get_settings_cards('integrations', 'seerr') %}

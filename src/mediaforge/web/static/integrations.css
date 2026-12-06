@@ -717,3 +717,73 @@
     margin-left: 6px;
   }
 }
+
+/* ── Seerr auto-download ── */
+.integ-auto-subtitle {
+  margin: 18px 0 8px;
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--text);
+}
+.integ-auto-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-bottom: 14px;
+}
+.integ-auto-table th {
+  text-align: left;
+  padding: 6px 10px 6px 0;
+  font-size: 0.78rem;
+  font-weight: 500;
+  color: var(--text-muted, rgba(255,255,255,0.55));
+}
+.integ-auto-table td {
+  padding: 6px 10px 6px 0;
+  vertical-align: middle;
+  font-size: 0.88rem;
+}
+.integ-auto-table td .integ-select { width: 100%; max-width: 280px; }
+.integ-auto-source { font-weight: 600; }
+.integ-auto-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.integ-auto-status {
+  font-size: 0.82rem;
+  line-height: 1.6;
+  color: var(--text-muted, rgba(255,255,255,0.55));
+}
+.integ-auto-error { color: var(--error); word-break: break-word; }
+.integ-auto-excluded {
+  margin: 0 0 14px;
+  padding-left: 18px;
+  font-size: 0.84rem;
+  line-height: 1.6;
+  color: var(--text-muted, rgba(255,255,255,0.55));
+}
+.integ-auto-excluded strong { color: var(--text); font-weight: 600; }
+
+@media (max-width: 640px) {
+  /* Stack the path table: one block per source, label above each select. */
+  .integ-auto-table,
+  .integ-auto-table tbody,
+  .integ-auto-table tr,
+  .integ-auto-table td { display: block; width: 100%; }
+  .integ-auto-table thead { display: none; }
+  .integ-auto-table tr {
+    padding: 10px 0;
+    border-bottom: 1px solid var(--border, rgba(255,255,255,0.08));
+  }
+  .integ-auto-table td { padding: 4px 0; }
+  .integ-auto-table td[data-label]:not(.integ-auto-source)::before {
+    content: attr(data-label);
+    display: block;
+    margin-bottom: 3px;
+    font-size: 0.74rem;
+    color: var(--text-muted, rgba(255,255,255,0.55));
+  }
+  .integ-auto-table td .integ-select { max-width: none; }
+  .integ-auto-actions > button { flex: 1 1 140px; }
+}

@@ -569,6 +569,11 @@ def register_seerr_routes(app):
         page_details = dict(details)
         page_details.update(_fetch_details(seerr_url, seerr_key, page_targets))
 
+        # What the auto-download did with each request (web/seerr_auto.py);
+        # the reason behind it only for admins.
+        from ..seerr_auto import request_states
+        auto_states = request_states(seerr_url, with_detail=_require_admin() is None)
+
         result = []
         for req in items:
             target = _target_of(req)
@@ -606,6 +611,7 @@ def register_seerr_routes(app):
                     s["seasonNumber"] for s in (req.get("seasons") or [])
                     if isinstance(s, dict) and s.get("seasonNumber") is not None
                 ),
+                "auto": auto_states.get(req["id"]),
             })
 
         return jsonify({
@@ -628,6 +634,48 @@ def register_seerr_routes(app):
             sto_lang_labels=sto_lang_labels,
             supported_providers=_runtime_state.enabled_providers(),
         )
+
+    @app.route("/api/seerr/auto", methods=["GET", "PUT"])
+    def api_seerr_auto():
+        """Settings and status of the Seerr auto-download (web/seerr_auto.py).
+
+        Route: GET/PUT /api/seerr/auto. Called from static/integrations.js
+        (Integrations > Seerr) and static/seerr.js (the admin quick toggle).
+
+        PUT takes any of ``enabled``, ``interval_minutes``, ``include_specials``
+        and ``paths`` ({source_id: {"series"/"movies": custom_path_id|null}});
+        what is left out stays as it is. Both answer with the full state.
+
+        Admin-only: it downloads on its own and approves requests upstream.
+        """
+        denied = _require_admin()
+        if denied:
+            return denied
+        from .. import seerr_auto
+        if request.method == "PUT":
+            error = seerr_auto.save_settings(request.get_json(silent=True))
+            if error:
+                return _err(error, 400)
+        return jsonify(seerr_auto.settings_payload())
+
+    @app.route("/api/seerr/auto/run", methods=["POST"])
+    def api_seerr_auto_run():
+        """Run the auto-download now instead of at the end of its interval.
+
+        Route: POST /api/seerr/auto/run. Called from static/integrations.js
+        ("Check now"). Admin-only, like the settings above.
+        """
+        denied = _require_admin()
+        if denied:
+            return denied
+        from .. import seerr_auto
+        if not seerr_auto.is_enabled():
+            return _err("disabled", 409)
+        seerr_url, _key = _seerr_config()
+        if not seerr_url:
+            return _err("not_configured", 400)
+        seerr_auto.wake()
+        return jsonify({"ok": True})
 
     @app.route("/api/seerr/requests/<int:req_id>/approve", methods=["POST"])
     def api_seerr_approve(req_id):

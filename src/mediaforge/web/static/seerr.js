@@ -288,6 +288,31 @@
     return out;
   }
 
+  // Auto-download state of a request (item.auto from the backend), shown as a
+  // small pill. Returns "" when the request has no auto state.
+  var AUTO_SOURCES = { aniworld: "AniWorld", sto: "SerienStream", megakino: "MegaKino" };
+
+  function autoPillHtml(req) {
+    var a = req && req.auto;
+    if (!a || !a.state) return "";
+    var labels = {
+      queued: t("Wird geladen", "Downloading"),
+      autosync: t("Auto-Sync", "Auto-Sync"),
+      no_match: t("Kein Treffer", "No match"),
+      ambiguous: t("Mehrdeutig", "Ambiguous"),
+      no_id: t("Keine ID", "No ID"),
+      error: t("Fehler", "Error"),
+    };
+    var label = labels[a.state];
+    if (!label) return "";
+    var tip = AUTO_SOURCES[a.source] || "";
+    if ((a.state === "error" || a.state === "ambiguous") && a.detail) {
+      tip += (tip ? ": " : "") + a.detail;
+    }
+    return '<span class="seerr-auto-pill seerr-auto-pill--' + escAttr(a.state) + '"' +
+      (tip ? ' title="' + escAttr(tip) + '"' : "") + ">" + esc(label) + "</span>";
+  }
+
   function gridClass() {
     return S.layout === "list" ? "seerr-rows" : "mf-poster-grid";
   }
@@ -424,6 +449,7 @@
       "</div>" +
 
       footHtml(req) +
+      autoPillHtml(req) +
       '<span class="seerr-sync-pill" data-req-id="' + escAttr(id) + '" hidden></span>' +
     "</article>";
   }
@@ -453,6 +479,7 @@
             ? " · " + esc(t("von", "by")) + " " + esc(req.requestedBy)
             : "") +
           (req.createdAt ? " · " + esc(relTime(req.createdAt)) : "") +
+          autoPillHtml(req) +
           '<span class="seerr-sync-pill" data-req-id="' + escAttr(id) + '" hidden></span>' +
         "</div>" +
       "</div>" +
@@ -1569,8 +1596,47 @@
     });
   }
 
+  // Admin-only "Auto" quick switch for the Seerr auto-download feature.
+  // Non-admins never see it and never trigger the request.
+  function wireAutoSwitch() {
+    if (window.seerrCanDecline !== true) return;
+    var wrap = document.getElementById("seerrAutoSwitch");
+    var box = document.getElementById("seerrAutoToggle");
+    if (!wrap || !box) return;
+    wrap.hidden = false;
+    fetch("/api/seerr/auto", { headers: { Accept: "application/json" } })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (d) { if (d) box.checked = !!d.enabled; })
+      .catch(function () { /* the switch simply stays unchecked */ });
+    box.addEventListener("change", function () {
+      var want = box.checked;
+      box.disabled = true;
+      fetch("/api/seerr/auto", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: want }),
+      })
+        .then(function (r) {
+          return r.json().then(function (d) { return { ok: r.ok, d: d }; });
+        })
+        .then(function (res) {
+          if (!res.ok) throw new Error((res.d && res.d.error) || "error");
+          box.checked = !!res.d.enabled;
+          showToast(res.d.enabled
+            ? t("Auto-Download eingeschaltet", "Auto download turned on")
+            : t("Auto-Download ausgeschaltet", "Auto download turned off"));
+        })
+        .catch(function (e) {
+          box.checked = !want;
+          showToast(t("Fehler: ", "Error: ") + e.message);
+        })
+        .then(function () { box.disabled = false; });
+    });
+  }
+
   function init() {
     loadPrefs();
+    wireAutoSwitch();
     syncToolbar();
     wireToolbar();
     wireBulkBar();

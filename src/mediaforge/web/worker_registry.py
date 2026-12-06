@@ -188,6 +188,13 @@ WORKERS: dict[str, dict] = {
         "fields": (F_STATUS, F_LAST_RUN, F_ENTRIES), "stall": None,
         "link": "/catalogue",
     },
+    "seerr_auto": {
+        # Seerr auto-download (web/seerr_auto.py). Idle while switched off,
+        # which is the default and no fault; no stall watchdog.
+        "label": "worker_seerr_auto", "external": True, "kind": KIND_SCHEDULED,
+        "fields": (F_STATUS, F_LAST_RUN, F_NEXT_RUN), "stall": None,
+        "link": "/seerr",
+    },
     "cache_evict": {
         "label": "worker_cacheevict", "external": False, "kind": KIND_SCHEDULED,
         "fields": (F_LAST_RUN, F_NEXT_RUN, F_STATUS), "stall": None,
