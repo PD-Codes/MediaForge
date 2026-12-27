@@ -46,7 +46,7 @@ KIND_MUSIC = "music"
 MEDIA_KINDS = (
     {"slug": KIND_VIDEO, "url": "video",  "label_en": "Movies & Series", "available": True,  "scans": True},
     {"slug": KIND_BOOK,  "url": "books",  "label_en": "eBooks",          "available": True,  "scans": True},
-    {"slug": KIND_MANGA, "url": "manga",  "label_en": "Manga",           "available": False, "scans": False},
+    {"slug": KIND_MANGA, "url": "manga",  "label_en": "Manga",           "available": True,  "scans": True},
     {"slug": KIND_COMIC, "url": "comics", "label_en": "Comics",          "available": True,  "scans": True},
     {"slug": KIND_MUSIC, "url": "music",  "label_en": "Music",           "available": False, "scans": False},
 )
@@ -57,6 +57,10 @@ _BY_URL = {k["url"]: k for k in MEDIA_KINDS}
 ALL_SLUGS = tuple(k["slug"] for k in MEDIA_KINDS)
 AVAILABLE_SLUGS = tuple(k["slug"] for k in MEDIA_KINDS if k["available"])
 SCANNABLE_SLUGS = tuple(k["slug"] for k in MEDIA_KINDS if k["scans"])
+
+# Both are fed by the comic scanner (same containers); their rows share the
+# `comics` key of the library cache.
+COMIC_SHELF_SLUGS = (KIND_COMIC, KIND_MANGA)
 
 # What a path is assigned to when nobody said otherwise -- and what every
 # path already configured on an existing instance is migrated to.
@@ -116,10 +120,17 @@ def normalize_kinds(value):
     Only scannable kinds survive. The UI does not offer the others, so their
     presence in a request body means either a stale client or a hand-crafted
     one; in both cases storing them would create a path that claims to hold
-    manga while nothing on the server can ever index it.
+    music while nothing on the server can ever index it.
     """
     kinds = [k for k in parse_kinds(value) if k in SCANNABLE_SLUGS]
     return ",".join(kinds or DEFAULT_KINDS)
+
+
+def is_manga_only(value):
+    """True if a path assigned `value` feeds the manga shelf and not the comic
+    one -- the only case in which its files can be read as manga throughout."""
+    kinds = parse_kinds(value)
+    return KIND_MANGA in kinds and KIND_COMIC not in kinds
 
 
 def path_has_kind(value, kind):

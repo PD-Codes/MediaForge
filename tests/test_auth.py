@@ -458,6 +458,18 @@ def test_the_home_page_offers_a_kids_account_no_mode_switch(kids):
     assert cfg["kids_enabled"] is False
 
 
+def test_a_session_ends_when_its_id_belongs_to_somebody_else(as_user, app):
+    """A restored backup brings its own accounts, under the same ids."""
+    client = as_user("admin")
+    assert client.get("/admin/api/users").status_code == 200
+    with client.session_transaction() as sess:
+        sess["user_name"] = "who-had-this-id-before"
+    # At once, not only at the next 15 second re-check.
+    assert client.get("/admin/api/users").status_code == 302
+    with client.session_transaction() as sess:
+        assert "user_id" not in sess
+
+
 def test_an_ordinary_account_is_not_limited(as_user, app):
     from mediaforge.web.age_gate import ceiling, is_kids_account
 

@@ -75,7 +75,10 @@ def _devinfos_fetch_and_store():
         resp = _GS.get(f"{base}/api/posts", timeout=_FETCH_TIMEOUT)
         resp.raise_for_status()
         data = resp.json()
-        raw_posts = data.get("posts") or []
+        raw_posts = data.get("posts")
+        if not isinstance(raw_posts, list):
+            # An error or maintenance answer, not an empty feed.
+            raise ValueError("answer without a post list")
         posts = []
         for rp in raw_posts:
             if not isinstance(rp, dict):
@@ -84,7 +87,7 @@ def _devinfos_fetch_and_store():
             # same post -- newer devInfo servers publish the UUID under both
             # keys -- but ``id`` used to be an SQLite rowid, which the server
             # reuses after a delete: a fresh post could inherit the number of a
-            # deleted one and therefore its row in devinfo_read, showing up as
+            # deleted one and therefore its row in devinfo_user_read, showing up as
             # already read the moment it arrived. Reading ``uid`` first makes
             # that impossible; the ``id`` fallback keeps older/self-hosted
             # devInfo servers working. Posts without either key are skipped --

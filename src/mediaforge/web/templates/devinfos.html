@@ -5,6 +5,8 @@
 {% endblock %}
 
 {% block content %}
+{# Updates are installed by admins; for everybody else the link leads nowhere. #}
+{% set _is_admin = not auth_enabled or (current_user and current_user.role == 'admin') %}
 <div class="devinfos-page">
   <div class="page-header devinfos-header">
     <div>
@@ -17,7 +19,7 @@
      refresh and needs the same deep link the server-rendered ones use. Passed
      as data instead of hardcoded in the script. #}
   <div class="devinfos-list" id="devinfosList"
-       data-settings-updates-url="{{ url_for('settings_page') }}#updates">
+       data-settings-updates-url="{% if _is_admin %}{{ url_for('settings_page') }}#updates{% endif %}">
     {% if posts %}
       {% for post in posts %}
       <div class="devinfo-card{% if post.is_read %} devinfo-card-read{% endif %}" data-type="{{ post.type or 'announcement' }}" data-id="{{ post.id }}">
@@ -47,7 +49,7 @@
           <span class="devinfo-release-tag">{{ post.release_tag }}</span>
           {% endif %}
           {% if post.release_published %}<span class="devinfo-release-date">{{ post.release_published }}</span>{% endif %}
-          <a class="devinfo-release-btn-sm" href="{{ url_for('settings_page') }}#updates">{{ _('Go to updates') }}</a>
+          {% if _is_admin %}<a class="devinfo-release-btn-sm" href="{{ url_for('settings_page') }}#updates">{{ _('Go to updates') }}</a>{% endif %}
         </div>
         {% endif %}
         {# body_html is the bleach-sanitised render of the (untrusted) remote

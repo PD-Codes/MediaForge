@@ -1,13 +1,15 @@
 {% extends "base.html" %}
 {% import "_library_nav.html" as libnav %}
-{% block title %}{{ libnav.kind_label('comic') }} — MediaForge{% endblock %}
+{% block title %}{{ libnav.kind_label(kind.slug) }} — MediaForge{% endblock %}
 {% block styles %}<link rel="stylesheet" href="{{ url_for('static', filename='library_core.css') }}">
 <link rel="stylesheet" href="{{ url_for('static', filename='library_comics.css') }}">{% endblock %}
 {% block content %}
+{# library_manga.html is this page with chapters instead of issues. #}
+{% set manga = kind.slug == 'manga' %}
 <div class="library-container">
 
   <div class="page-header" style="margin-bottom:18px">
-    <h1 class="page-title">{{ libnav.kind_label('comic') }}</h1>
+    <h1 class="page-title">{{ libnav.kind_label(kind.slug) }}</h1>
     <div id="libSummaryPills" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;"></div>
   </div>
 
@@ -22,8 +24,8 @@
           <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
         </svg>
         <input type="search" class="mf-search-input" id="libSearchInput"
-               placeholder="{{ _('Search series, publisher or issue…') }}"
-               aria-label="{{ _('Search series, publisher or issue…') }}"
+               placeholder="{{ _('Search series, publisher or chapter…') if manga else _('Search series, publisher or issue…') }}"
+               aria-label="{{ _('Search series, publisher or chapter…') if manga else _('Search series, publisher or issue…') }}"
                oninput="libOnSearch(this.value)" autocomplete="off">
         <button type="button" class="mf-search-clear" id="libSearchClear"
                 onclick="libClearSearch()" aria-label="{{ _('Clear search') }}" hidden>&times;</button>
@@ -42,8 +44,8 @@
     <div class="mf-toolbar-row">
       <div class="mf-segmented lib-filter-toggle" id="libFilterToggle" role="group" aria-label="{{ _('Filter') }}">
         <button type="button" class="mf-segmented-btn active" id="libFilter-all"    onclick="libSetFilter('all')"    aria-pressed="true"  title="{{ _('Show all') }}">{{ _('All') }}</button>
-        <button type="button" class="mf-segmented-btn"        id="libFilter-series" onclick="libSetFilter('series')" aria-pressed="false" title="{{ _('Runs with more than one issue') }}">{{ pgettext('comics', 'Series') }}</button>
-        <button type="button" class="mf-segmented-btn"        id="libFilter-single" onclick="libSetFilter('single')" aria-pressed="false" title="{{ _('Single issues and one-shots') }}">{{ _('One-shots') }}</button>
+        <button type="button" class="mf-segmented-btn"        id="libFilter-series" onclick="libSetFilter('series')" aria-pressed="false" title="{{ _('Series with more than one chapter') if manga else _('Runs with more than one issue') }}">{{ pgettext('comics', 'Series') }}</button>
+        <button type="button" class="mf-segmented-btn"        id="libFilter-single" onclick="libSetFilter('single')" aria-pressed="false" title="{{ _('Single chapters and one-shots') if manga else _('Single issues and one-shots') }}">{{ _('One-shots') }}</button>
       </div>
 
       <span class="mf-toolbar-sep" aria-hidden="true"></span>
@@ -54,7 +56,7 @@
         <button type="button" class="mf-segmented-btn active" id="libGroup-series" onclick="libSetGroup('series')"
                 aria-pressed="true" title="{{ _('One card per series') }}">{{ pgettext('comics', 'Series') }}</button>
         <button type="button" class="mf-segmented-btn" id="libGroup-issues" onclick="libSetGroup('issues')"
-                aria-pressed="false" title="{{ _('Every issue on its own card') }}">{{ _('Single issues') }}</button>
+                aria-pressed="false" title="{{ _('Every chapter on its own card') if manga else _('Every issue on its own card') }}">{{ _('Single chapters') if manga else _('Single issues') }}</button>
       </div>
 
       <span class="mf-toolbar-sep" aria-hidden="true"></span>
@@ -62,7 +64,7 @@
       <div class="mf-segmented" id="libSortToggle" role="group" aria-label="{{ _('Sort') }}">
         <button type="button" class="mf-segmented-btn active" id="libSort-name" onclick="libSetSort('name')" title="{{ _('Sort by series') }}">A–Z <span id="libSortDir-name" style="font-size:0.7rem;opacity:0.8">↑</span></button>
         <button type="button" class="mf-segmented-btn"        id="libSort-size" onclick="libSetSort('size')" title="{{ _('Sort by size') }}">{{ _('Size') }} <span id="libSortDir-size" style="font-size:0.7rem;opacity:0.8"></span></button>
-        <button type="button" class="mf-segmented-btn"        id="libSort-issues" onclick="libSetSort('issues')" title="{{ _('Sort by issue count, or by date added in the single-issue view') }}">{{ _('Issues') }} <span id="libSortDir-issues" style="font-size:0.7rem;opacity:0.8"></span></button>
+        <button type="button" class="mf-segmented-btn"        id="libSort-issues" onclick="libSetSort('issues')" title="{{ _('Sort by chapter count, or by date added in the single-chapter view') if manga else _('Sort by issue count, or by date added in the single-issue view') }}">{{ _('Chapters') if manga else _('Issues') }} <span id="libSortDir-issues" style="font-size:0.7rem;opacity:0.8"></span></button>
       </div>
 
       <div class="mf-toolbar-gap"></div>
@@ -123,6 +125,7 @@
 {% endblock %}
 {% block scripts %}
 <script>
+  var libPageKind = "{{ kind.slug }}";
   var libraryCanDelete = {{ 'true' if not auth_enabled or (current_user and current_user.role == 'admin') else 'false' }};
 </script>
 <!-- Page module first, core second: library_core.js runs its init on parse

@@ -27,6 +27,7 @@ from flask import jsonify
 from flask import request
 
 from .. import runtime_state
+from ..age_gate import refuse_download
 from ..auth import get_current_user
 from ..db import add_to_queue
 from ..db import is_series_queued_or_running
@@ -266,6 +267,9 @@ def register_direct_link_routes(app):
         url = str(data.get("url", "")).strip()
         if not url:
             return jsonify({"error": "url is required"}), 400
+        refused = refuse_download(url)
+        if refused:
+            return refused
 
         from ...models.direct_link.probe import UnsafeUrlError, probe_direct_link_formats
         try:
@@ -309,6 +313,9 @@ def register_direct_link_routes(app):
         source_provider = str(data.get("provider", "")).strip() or None
         if not url:
             return jsonify({"error": "url is required"}), 400
+        refused = refuse_download(url)
+        if refused:
+            return refused
 
         username = None
         if runtime_state.AUTH_ENABLED:

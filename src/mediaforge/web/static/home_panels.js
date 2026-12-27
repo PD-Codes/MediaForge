@@ -128,6 +128,8 @@
           + "H4a1 1 0 0 1-1-1v-3a2 2 0 1 0 0-4z",
     // play in a circle
     "continue": "M10 8l6 4-6 4V8zM12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20z",
+    // open book
+    reading: "M2 4h6a4 4 0 0 1 4 4v12a3 3 0 0 0-3-3H2zM22 4h-6a4 4 0 0 0-4 4v12a3 3 0 0 1 3-3h7z",
     // bookmark
     watchlist: "M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z",
     // stacked discs
@@ -213,7 +215,7 @@
   // enumerate in advance, so it is a correct default, not a special case.
   const COLUMN_OF = {
     queue: 0, gaps: 0, activity: 0,
-    "continue": 1, watchlist: 1, newlib: 1, upcoming: 1,
+    "continue": 1, reading: 1, watchlist: 1, newlib: 1, upcoming: 1,
     library: 2, storage: 2, system: 2, sources: 2, wrapped: 2,
   };
   const DEFAULT_COLUMN = 1;
@@ -571,7 +573,8 @@
         const close = item.action ? '</button>' : (item.href ? '</a>' : '</div>');
         const sub = text(item.sub_key, item.sub, item.sub_args);
         return '<li>' + open +
-          '<span class="hp-item-title">' + esc(item.title) + '</span>' +
+          // No title: another account's download, see queue.js.
+          '<span class="hp-item-title">' + esc(item.title || t("Anderer Download", "Another download")) + '</span>' +
           (sub ? '<span class="hp-item-sub">' + esc(sub) + '</span>' : '') +
           (item.percent === null || item.percent === undefined ? '' :
             '<span class="hp-item-bar"><i style="width:' + Number(item.percent) + '%"></i></span>') +
@@ -728,8 +731,10 @@
   // and one button on the right.
 
   function thumb(item) {
+    // The gradient stays behind the picture for a cover that is not extracted yet.
     return item.poster_url
-      ? '<img class="dash-gap-art" src="' + esc(item.poster_url) + '" alt="" loading="lazy">'
+      ? '<img class="dash-gap-art" src="' + esc(item.poster_url) + '" alt="" loading="lazy" style="' +
+        esc(fauxArt(item.title)) + '">'
       : '<span class="dash-gap-art is-faux" style="' + esc(fauxArt(item.title)) + '"></span>';
   }
 
@@ -783,6 +788,32 @@
     card(id,
          head(HT("continue_watching"), "", OWN_ICONS["continue"]),
          '<ul class="dash-gaps">' + paged.rowsHtml + '</ul>' + paged.pagerHtml);
+  }
+
+  /** Unfinished books, comics and manga. No skeleton (SKELETON_IDS): most
+      installs have no reading shelf, and the card would flash and vanish. */
+  function renderReading(overrideId) {
+    const id = overrideId || "reading";
+    if (isHidden(id)) return;
+    const list = feedPersonal.reading || [];
+    if (!list.length) { dropCard_(id); return; }
+    const isNew = !document.getElementById("dashCard-" + id);
+    const rows = list.map(function (it, n) {
+      const percent = Math.round(it.percent) + " %";
+      return listRow(it, it.sub ? it.sub + " · " + percent : percent, it.percent,
+        '<button type="button" class="dash-btn" data-read="' + n + '">' +
+        esc(HT("dash_resume")) + '</button>');
+    });
+    const paged = pagedRows(id, rows);
+    const el = card(id,
+         head(HT("continue_reading"), "", OWN_ICONS.reading),
+         '<ul class="dash-gaps">' + paged.rowsHtml + '</ul>' + paged.pagerHtml);
+    // It arrives after the skeletons, so without a saved place it would land
+    // at the end of the column instead of next to "Continue watching".
+    if (isNew && !cardLayout().has("reading")) {
+      const watching = document.getElementById("dashCard-continue");
+      if (watching) watching.after(el); else el.parentNode.prepend(el);
+    }
   }
 
   /** Same wording the poster row used. */
@@ -839,6 +870,7 @@
   // reasoning card() already documents for multi:true widgets).
   const FEED_RERENDER = {
     gaps: renderGaps, upcoming: renderUpcoming, "continue": renderContinue,
+    reading: renderReading,
     watchlist: renderWatchlist, newlib: renderNewLibrary,
   };
   function rerenderCard(id) {
@@ -856,6 +888,7 @@
     renderSources();
     renderUpcoming();
     renderContinue();
+    renderReading();
     renderWatchlist();
     renderNewLibrary();
     if (typeof window.mfHomeSyncDashEmpty === "function") window.mfHomeSyncDashEmpty();
@@ -902,7 +935,7 @@
   // survive that.
   colsRoot.addEventListener("click", function (ev) {
     const el = ev.target.closest(
-      "[data-action],[data-gap-search],[data-gap-ignore],[data-play],[data-open-series]," +
+      "[data-action],[data-gap-search],[data-gap-ignore],[data-play],[data-read],[data-open-series]," +
       "[data-page-dir],.dash-close");
     if (!el) return;
     if (el.hasAttribute("data-page-dir")) {
@@ -956,6 +989,11 @@
       } else if (typeof window.showToast === "function") {
         window.showToast(HT("player_loading"));
       }
+      return;
+    }
+    if (el.hasAttribute("data-read")) {
+      const it = (feedPersonal.reading || [])[parseInt(el.dataset.read, 10)];
+      if (it) window.openReader(it.path, it.ext, it.title, it.key);
       return;
     }
     if (el.hasAttribute("data-open-series")) {
@@ -1072,6 +1110,7 @@
     sources: { title: function () { return HT("sources"); }, icon: OWN_ICONS.sources, render: renderSources },
     upcoming: { title: function () { return HT("dash_today"); }, icon: OWN_ICONS.upcoming, render: renderUpcoming },
     "continue": { title: function () { return HT("continue_watching"); }, icon: OWN_ICONS["continue"], render: renderContinue },
+    reading: { title: function () { return HT("continue_reading"); }, icon: OWN_ICONS.reading, render: renderReading },
     watchlist: { title: function () { return HT("your_watchlist"); }, icon: OWN_ICONS.watchlist, render: renderWatchlist },
     newlib: { title: function () { return HT("new_in_library"); }, icon: OWN_ICONS.newlib, render: renderNewLibrary },
   };
@@ -1098,6 +1137,7 @@
   function addMenuEntries() {
     const out = [];
     Object.keys(FEED_CATALOG).forEach(function (id) {
+      if (id === "reading" && !(feedPersonal.reading || []).length) return;
       const entry = FEED_CATALOG[id];
       const onBoard = !!document.getElementById("dashCard-" + id);
       if (isMulti(id) || !onBoard) {

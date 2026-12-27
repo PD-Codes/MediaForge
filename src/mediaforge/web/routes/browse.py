@@ -4,6 +4,9 @@ Extracted from create_app as a plain route-registration function
 (no Flask blueprint: endpoint names stay bare so url_for() keeps working).
 """
 
+from ...home_feed import FEED_ROWS
+from ...home_feed import FEED_TYPES
+from ...home_feed import READING_FEED_TYPES
 from ...home_feed import iter_home_feed_sources
 from ...providers import resolve_provider
 from ...search import fetch_hanime_new
@@ -25,10 +28,17 @@ from ...search import fetch_popular_series
 from ...search import random_anime
 from ..db import get_browse_cache_stale
 from ..db import get_custom_paths
+from ..db import get_recent_reading_progress
 from ..db import get_setting
+from ..media_kinds import KIND_BOOK
+from ..media_kinds import KIND_COMIC
+from ..media_kinds import KIND_MANGA
 from ..lang_folders import LANG_FOLDERS
 from ..db import get_tmdb_cache
 from ..db import set_browse_cache
+from ..age_gate import allows_adult
+from ..age_gate import filter_library_titles
+from ..age_gate import source_of
 from ..source_policy import source_enabled as _source_enabled
 from ..source_policy import is_english_only_source as _is_english_only_source
 from ..source_policy import search_sources
@@ -72,9 +82,10 @@ _BROWSE_TTL = 3600  # 1 hour
 # v3: hanime listings are filled up to a full grid after franchise grouping
 #     and the censored/uncensored filter.
 _CARD_SCHEMA = "v3"
-# "Could be for you" results, per username. Six hours: the row is built
-# from caches that barely move, and a home page must not recompute it on
-# every reload.
+# "Could be for you" results, per username, age limit, library scope and
+# media-server user (so entering kids mode or an admin's approval takes effect
+# at once). Six hours: the row is built from caches that barely move, and a home
+# page must not recompute it on every reload.
 _FORYOU_MEMO: "_OD" = _OD()
 _FORYOU_TTL = 6 * 3600
 
@@ -157,7 +168,9 @@ def _browse_json(key, fetch_fn, error_message):
         return jsonify({"results": [], "pending": True}), 202
     if results is None:
         return jsonify({"error": error_message}), 502
-    return jsonify({"results": _proxy_result_list(results)})
+    # Filtered on the way out, never before storing: the cache is shared.
+    return jsonify({"results": _feed_apply_age_limit(
+        _proxy_result_list(results), _feed_max_fsk())})
 
 
 def _cached_browse(key, fetch_fn):
@@ -539,6 +552,9 @@ def downloaded_folder_names(scope=None) -> list:
 # mediaforge/home_feed.py's register_home_feed_source).
 
 _FEED_ROW_ORDER = ("new", "popular", "movies")
+# Rows made of every card of one media type, whichever list it came from. The
+# reading ones exist only while a source feeds them (_feed_reading_rows).
+_FEED_TYPE_ROWS = ("movies",) + READING_FEED_TYPES
 _FEED_LIMIT_DEFAULT = 30
 _FEED_LIMIT_MAX = 60
 
@@ -587,6 +603,8 @@ _FEED_ROW_SOURCES = {
     "new":       {"hint": "sources",  "link": ""},
     "popular":   {"hint": "sources",  "link": ""},
     "movies":    {"hint": "sources",  "link": ""},
+    "manga":     {"hint": "sources",  "link": ""},
+    "books":     {"hint": "sources",  "link": ""},
     # Seasons with holes in them. The data is the statistics page's
     # "incomplete series" list; what makes it a home row is that every card
     # carries an action ("load what is missing") instead of a number.
@@ -620,7 +638,8 @@ _FEED_PERSONAL_ROWS = ("continue", "library", "watchlist", "upcoming", "gaps",
 # place it earns its space. Ahead of "continue" it would be presumptuous --
 # the thing you already started beats anything this can infer.
 _FEED_DEFAULT_ORDER = ("continue", "library", "because", "new", "popular",
-                       "gaps", "movies", "watchlist", "upcoming")
+                       "gaps", "movies", "manga", "books", "watchlist",
+                       "upcoming")
 _FEED_CARDS_CHOICES = (10, 20, 30, 40, 60)
 
 
@@ -774,6 +793,14 @@ def _feed_gap_rows(lib_titles, limit=12):
     return out[:limit]
 
 
+def _feed_reading_rows():
+    """The reading rows that exist right now: "manga" / "books", each while at
+    least one enabled source of that type is registered."""
+    present = {src["media_type"] for src in iter_home_feed_sources()
+               if _feed_source_enabled(src["source_id"])}
+    return tuple(row for row in READING_FEED_TYPES if row in present)
+
+
 def _feed_clean_order(raw, fallback=None):
     """Parse a stored order string into a complete, duplicate-free row list.
 
@@ -789,7 +816,8 @@ def _feed_clean_order(raw, fallback=None):
     for row in (fallback or _FEED_DEFAULT_ORDER):
         if row not in out:
             out.append(row)
-    return out
+    absent = set(READING_FEED_TYPES) - set(_feed_reading_rows())
+    return [row for row in out if row not in absent]
 
 
 def _feed_clean_list(raw, allowed):
@@ -819,7 +847,7 @@ def feed_global_defaults():
         "sources_off": _feed_clean_list(get_setting("home_default_sources_off", ""),
                                         all_feed_source_ids()),
         "types_off": _feed_clean_list(get_setting("home_default_types_off", "adult"),
-                                      ("series", "movies", "adult")),
+                                      FEED_TYPES),
     }
 
 
@@ -1072,6 +1100,80 @@ def _feed_collect(bucket, order_ids, limit, taken, index, labels):
     return out
 
 
+def reading_shelf(kind, scope=None):
+    """The cached entries of one reading shelf the caller may see: book dicts
+    for KIND_BOOK, series dicts (with their issues) for KIND_COMIC/KIND_MANGA."""
+    from ..db import get_all_library_cache_shared
+    from ..groups import scope_allows
+    from .library import lib_current_scope, lib_path_keys_for_kind
+    active = lib_path_keys_for_kind(kind)
+    scope = lib_current_scope() if scope is None else scope
+    field = "books" if kind == KIND_BOOK else "comics"
+    out = []
+    for path_key, entry in (get_all_library_cache_shared() or {}).items():
+        if path_key in active and scope_allows(scope, path_key):
+            out.extend((entry.get("data") or {}).get(field) or [])
+    return out
+
+
+def _shelf_names(kind, field) -> list:
+    try:
+        return sorted({entry[field] for entry in reading_shelf(kind) if entry.get(field)})
+    except Exception:
+        logger.debug("[Browse] %s shelf unavailable", kind, exc_info=True)
+        return []
+
+
+def _feed_continue_reading(username, limit=12):
+    """This account's unfinished books and issues, newest first.
+
+    Only the account's own positions: the shared bucket routes/reading.py falls
+    back to would show everybody what somebody else is reading.
+    """
+    from urllib.parse import quote
+    # More than are shown: a position outlives the file it belongs to.
+    progress = get_recent_reading_progress(username=username, limit=100)
+    if not progress:
+        return []
+    books = {book.get("key"): book for book in reading_shelf(KIND_BOOK)}
+    issues = {issue.get("key"): (series, issue)
+              for kind in (KIND_COMIC, KIND_MANGA) for series in reading_shelf(kind)
+              for issue in series.get("issues") or []}
+    out = []
+    for prog in progress:
+        key = prog["book_key"]
+        if key in issues:
+            series, issue = issues[key]
+            name = series.get("series") or ""
+            number = issue.get("number")
+            title = name + (" #" + number if number else "")
+            path, ext, sub = issue["path"], issue.get("ext"), issue.get("title")
+            cover = "/api/library/comic/cover?path=" + quote(path, safe="")
+        elif key in books:
+            book = books[key]
+            formats = [f for f in book.get("formats") or [] if f.get("readable")]
+            if not formats:
+                continue
+            # A page number is only good in the PDF, a CFI only in the EPUB.
+            is_cfi = prog["location"].startswith("epubcfi")
+            fmt = next((f for f in formats if (f["ext"] != "pdf") == is_cfi), formats[0])
+            title = name = book.get("title") or ""
+            path, ext = fmt["path"], fmt["ext"]
+            sub = ", ".join((book.get("authors") or [])[:2])
+            # Same choice as libBookCoverUrl() in static/library_books.js.
+            if book.get("cover_path"):
+                cover = "/api/library/book/cover?path=" + quote(book["cover_path"], safe="")
+            else:
+                source = next((f for f in formats if f["ext"] == "epub"), formats[0])
+                cover = "/api/library/book/embedded-cover?path=" + quote(source["path"], safe="")
+        else:
+            continue
+        out.append({"title": title, "folder": name, "sub": sub or "", "key": key,
+                    "path": path, "ext": str(ext or "").lstrip("."),
+                    "percent": round(prog["percent"], 1), "poster_url": cover})
+    return filter_library_titles(out)[:limit]
+
+
 def register_browse_routes(app):
     """Register all browse/discovery routes (anime, series, movie listings,
     hanime, and the local downloaded-folders lookup) on the Flask app."""
@@ -1213,9 +1315,9 @@ def register_browse_routes(app):
         censored/uncensored display prefs. GET /api/hanime/new.
 
         Returns an empty list unless the adult hanime source is explicitly
-        enabled. Called from static/app.js's `loadHanimeBrowse()`."""
+        enabled and this session may see it. Called from static/app.js's `loadHanimeBrowse()`."""
         # Adult source: only serve data when the user has explicitly enabled it.
-        if not _hanime_enabled():
+        if not _hanime_enabled() or not allows_adult():
             return jsonify({"results": []})
         show_censored, show_uncensored, suffix = _hanime_censorship_prefs()
         return _browse_json(
@@ -1229,8 +1331,8 @@ def register_browse_routes(app):
         censored/uncensored display prefs. GET /api/hanime/trending.
 
         Returns an empty list unless the adult hanime source is explicitly
-        enabled. Called from static/app.js's `loadHanimeBrowse()`."""
-        if not _hanime_enabled():
+        enabled and this session may see it. Called from static/app.js's `loadHanimeBrowse()`."""
+        if not _hanime_enabled() or not allows_adult():
             return jsonify({"results": []})
         show_censored, show_uncensored, suffix = _hanime_censorship_prefs()
         return _browse_json(
@@ -1354,12 +1456,12 @@ def register_browse_routes(app):
                 return False
             if mtype == "adult" and not want_adult:
                 return False
-            if only_row == "movies":
-                # The movie row is derived from media_type, not from a
-                # fetcher name, so it draws on every row -- but only on the
-                # sources that actually publish movies.
-                return mtype == "movies"
-            if only_row and row != only_row:
+            if only_row in _FEED_TYPE_ROWS:
+                # These rows are derived from media_type, not from a fetcher
+                # name, so they draw on every row -- but only on the sources
+                # that actually publish that type.
+                return mtype == only_row
+            if only_row and (row != only_row or mtype in READING_FEED_TYPES):
                 return False
             return True
 
@@ -1405,11 +1507,18 @@ def register_browse_routes(app):
         # 4. Proxy posters + inline cached TMDB, once per source list (both
         #    read settings, so this stays in the request thread).
         for key, items in fetched.items():
+            if items and items[0]["media_type"] in READING_FEED_TYPES:
+                # No TMDB: it only knows films and series, so a manga would get
+                # the rating and the plot of the anime of the same name.
+                items = [dict(i, poster_url=_poster_proxy(i.get("poster_url")))
+                         for i in items]
+            else:
+                items = _proxy_result_list(items)
             fetched[key] = _feed_apply_age_limit(
-                _proxy_result_list(items), max_fsk,
+                items, max_fsk,
                 builtin=bool(meta.get(key[1], {}).get("builtin")))
 
-        # 5. Rows. `taken` spans all three, so nothing is shown twice.
+        # 5. Rows. `taken` spans all of them, so nothing is shown twice.
         labels = {sid: meta[sid]["label"] for sid in meta}
         taken, index = set(), {}
         rows = {}
@@ -1417,19 +1526,24 @@ def register_browse_routes(app):
         # each request only knows its own. static/home_feed.js dedupes across
         # rows on the client instead (dedupeRows()), which it can do because
         # it is the side that eventually holds all of them.
-        for row in ([only_row] if only_row else _FEED_ROW_ORDER):
+        for row in ([only_row] if only_row
+                    else _FEED_ROW_ORDER + _feed_reading_rows()):
             if row in hidden:
                 # A row nobody sees is a row nobody has to pay for.
                 rows[row] = []
                 continue
-            if row == "movies":
+            if row in _FEED_TYPE_ROWS:
                 bucket = {}
-                for (r, sid), items in fetched.items():
-                    movies = [i for i in items if i.get("media_type") == "movies"]
-                    if movies:
-                        bucket.setdefault(sid, []).extend(movies)
+                # "new" before "popular", whatever order a module named them in.
+                for (r, sid), items in sorted(
+                        fetched.items(), key=lambda kv: FEED_ROWS.index(kv[0][0])):
+                    typed = [i for i in items if i.get("media_type") == row]
+                    if typed:
+                        bucket.setdefault(sid, []).extend(typed)
             else:
-                bucket = {sid: items for (r, sid), items in fetched.items() if r == row}
+                bucket = {sid: [i for i in items
+                                if i.get("media_type") not in READING_FEED_TYPES]
+                          for (r, sid), items in fetched.items() if r == row}
             rows[row] = _feed_collect(bucket, order, collect, taken, index, labels)
 
         return {
@@ -1524,11 +1638,15 @@ def register_browse_routes(app):
         except Exception:
             username = None
         username = username or ""
+        from .library import lib_current_scope
+        from .. import mediaplayer
+        memo_key = (username, _feed_max_fsk(), tuple(lib_current_scope()),
+                    mediaplayer.linked_user())
 
         now = _time.time()
         refresh = request.args.get("refresh") in ("1", "true", "yes")
         if not refresh:
-            entry = _FORYOU_MEMO.get(username)
+            entry = _FORYOU_MEMO.get(memo_key)
             if entry and now - entry[0] < _FORYOU_TTL:
                 return jsonify(entry[1])
 
@@ -1538,9 +1656,9 @@ def register_browse_routes(app):
             logger.exception("[HomeFeed] for-you row failed")
             payload = {"configured": False, "items": [], "hero": [],
                        "generated_at": now}
-        _FORYOU_MEMO[username] = (now, payload)
-        # ponytail: one entry per account, dropped oldest-first. Ceiling is the
-        # user count, which for this app is a household.
+        _FORYOU_MEMO[memo_key] = (now, payload)
+        # One entry per account (two with kids mode), dropped oldest-first.
+        # Ceiling is the user count, which for this app is a household.
         while len(_FORYOU_MEMO) > 20:
             _FORYOU_MEMO.popitem(last=False)
         return jsonify(payload)
@@ -1564,7 +1682,7 @@ def register_browse_routes(app):
             username = None
 
         out = {"continue": [], "watchlist": [], "library": [], "upcoming": [],
-               "gaps": [], "because": [], "because_seed": "",
+               "gaps": [], "because": [], "because_seed": "", "reading": [],
                "continue_source": "local"}
         hidden = set(feed_effective_config()["hidden"])
         # Reading the whole library to fill a row the user switched off is
@@ -1582,7 +1700,7 @@ def register_browse_routes(app):
         if "continue" not in hidden:
             try:
                 from .. import mediaplayer
-                linked = (_feed_user_prefs().get("mediaplayer_user") or "").strip()
+                linked = mediaplayer.linked_user()
                 if linked and mediaplayer.is_configured():
                     remote_continue = mediaplayer.continue_watching(linked, limit=15)
                     if remote_continue is not None:
@@ -1601,15 +1719,19 @@ def register_browse_routes(app):
             if ("continue" in hidden or remote_continue is not None) \
                     and "library" in hidden and "gaps" in hidden:
                 raise StopIteration
-            from .library import lib_path_keys_for_kind, lib_iter_cached_titles
+            from .library import (lib_current_scope, lib_iter_cached_titles,
+                                  lib_path_keys_for_kind)
             from ..db import get_all_library_cache_shared
+            from ..groups import scope_allows
             from ..media_kinds import KIND_VIDEO
             # Video only: "continue watching" and "new in your library"
             # are about episodes, and a path assigned to eBooks holds none.
             active = lib_path_keys_for_kind(KIND_VIDEO)
+            scope = lib_current_scope()
+            found = []
             for path_key, entry in (get_all_library_cache_shared() or {}).items():
-                if path_key not in active:
-                    continue          # leftover of a removed scan target
+                if path_key not in active or not scope_allows(scope, path_key):
+                    continue          # removed scan target / not this account's
                 # A cache entry is a DICT ({"titles": [...], "lang_folders":
                 # [...], "books": [...]}), not a list of titles. Iterating it
                 # directly yielded the KEY STRINGS, so title.get() below raised
@@ -1617,12 +1739,14 @@ def register_browse_routes(app):
                 # silently empty on every install with a library. Use the same
                 # reader the library page uses -- including lang_folders, which
                 # this never handled at all.
-                for title in lib_iter_cached_titles(entry.get("data")):
-                    lib_titles.append(title)
-                    for skey, eps in (title.get("seasons") or {}).items():
-                        for ep in eps:
-                            if ep.get("path"):
-                                by_path[ep["path"]] = (title, skey, ep)
+                found.extend(lib_iter_cached_titles(entry.get("data")))
+            # Same two limits as the library page: location scope and age.
+            lib_titles = filter_library_titles(found)
+            for title in lib_titles:
+                for skey, eps in (title.get("seasons") or {}).items():
+                    for ep in eps:
+                        if ep.get("path"):
+                            by_path[ep["path"]] = (title, skey, ep)
         except StopIteration:
             pass
         except Exception:
@@ -1657,6 +1781,12 @@ def register_browse_routes(app):
         except Exception:
             logger.debug("[HomeFeed] continue-watching lookup failed", exc_info=True)
 
+        # --- Continue reading
+        try:
+            out["reading"] = _feed_continue_reading(username)
+        except Exception:
+            logger.debug("[HomeFeed] continue-reading lookup failed", exc_info=True)
+
         # --- New in your library
         try:
             if "library" in hidden:
@@ -1681,7 +1811,10 @@ def register_browse_routes(app):
             if "watchlist" in hidden:
                 raise StopIteration
             from ..db import get_favourites
+            adult_ok = allows_adult()
             for fav in (get_favourites(added_by=username) or [])[:20]:
+                if not adult_ok and (source_of(fav.get("series_url")) or {}).get("adult"):
+                    continue
                 poster = fav.get("poster_url") or ""
                 if poster and not poster.startswith("/api/img"):
                     poster = _poster_proxy(poster)
@@ -1767,6 +1900,10 @@ def register_browse_routes(app):
         except Exception:
             logger.debug("[HomeFeed] because-you-watched row failed", exc_info=True)
 
+        # --- Rows that do not come from the library titles filtered above.
+        for row in ("continue", "watchlist", "upcoming"):
+            out[row] = filter_library_titles(out[row])
+
         # --- Artwork for the rows that come from the library. Done once here
         #     rather than per row, so every card that CAN have a poster gets
         #     one and the placeholder is genuinely "TMDB does not know this".
@@ -1795,7 +1932,7 @@ def register_browse_routes(app):
         row, so it cannot be left out.
         """
         row = str(row or "").strip().lower()
-        if row not in ("new", "popular", "movies"):
+        if row not in _FEED_ROW_ORDER + _feed_reading_rows():
             return jsonify({"error": "unknown row"}), 404
         return jsonify(_feed_build(only_row=row))
 
@@ -1813,14 +1950,20 @@ def register_browse_routes(app):
         the table, never resolved here: resolving is a TMDB lookup per folder
         and has no business happening inside a page load.
 
+        `manga` and `books` are the names on the two reading shelves. They are
+        separate from `folders` on purpose: a video folder says nothing about
+        whether the manga of the same name is there.
+
         Called from static/app.js's `loadDownloadedFolders()`."""
         # If MediaScan is active and using a media-server source,
         # signal the frontend to skip the folder check entirely.
         ms_enabled = get_setting("mediascan_enabled", "0") == "1"
         ms_source  = get_setting("mediascan_source",  "") or ""
+        shelves = {"manga": _shelf_names(KIND_MANGA, "series"),
+                   "books": _shelf_names(KIND_BOOK, "title")}
         if ms_enabled and ms_source and ms_source != "folders":
             return jsonify({"folders": [], "aliases": {}, "source": "mediascan",
-                            "mediascan_source": ms_source})
+                            "mediascan_source": ms_source, **shelves})
 
         # Scoped: a group restricted to some locations must not learn the
         # folder names of the others from here either.
@@ -1837,7 +1980,7 @@ def register_browse_routes(app):
                        if folder in visible}
         except Exception:
             logger.debug("[Browse] Alias index unavailable", exc_info=True)
-        resp = jsonify({"folders": folders, "aliases": aliases})
+        resp = jsonify({"folders": folders, "aliases": aliases, **shelves})
         # Every page asks for this list on load; it rarely changes, so the
         # browser revalidates and usually gets an empty 304 instead of the
         # whole list (hundreds of KB with a large alias index).

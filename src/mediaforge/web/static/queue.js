@@ -231,9 +231,16 @@ window.QHub = (function () {
     return String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
   }
 
-  /** S02E11 out of a source URL, or "" when it isn't an episode URL. */
+  /** S02E11 or "Kap. 7.5" out of a source URL, or "" when it isn't an episode URL. */
   function episodeCode(url) {
     if (!url) return "";
+    // A manga chapter or a book volume, see reading_sources.py.
+    const part = new URLSearchParams(url.split("#")[1] || "");
+    if (part.has("chapter")) {
+      const number = part.get("n") || part.get("v");
+      if (part.has("n")) return number ? t("Kap. ", "Ch. ") + number : "Extra";
+      return number ? t("Band ", "Vol. ") + number : t("Buch", "Book");
+    }
     const m = url.match(/staffel-(\d+)\/episode-(\d+)/i);
     if (m) return "S" + String(m[1]).padStart(2, "0") + "E" + String(m[2]).padStart(2, "0");
     const f = url.match(/filme\/film-(\d+)/i);
@@ -513,7 +520,9 @@ function _qNormDownload(item) {
     };
   }
 
-  const src = Q.sourceLabel(item.series_url);
+  const src = item.reading ? "" : Q.sourceLabel(item.series_url);
+  const unit = item.reading === "manga" ? t(" Kap.", " ch.")
+    : item.reading ? t(" Bücher", " books") : " Ep.";
   return {
     queue: "downloads",
     epPct: (!singleEpisode && (running || cancelling)) ? (fp.percent || 0) : null,
@@ -521,7 +530,7 @@ function _qNormDownload(item) {
     id: item.id,
     raw: item,
     title: item.title,
-    episode: Q.episodeCode(item.current_url) || (item.total_episodes > 1 ? item.total_episodes + " Ep." : ""),
+    episode: Q.episodeCode(item.current_url) || (item.total_episodes > 1 ? item.total_episodes + unit : ""),
     chip: [src, item.provider].filter(Boolean).join(" · "),
     language: item.language_label || item.language || "",
     poster: item.poster || "",
@@ -993,6 +1002,7 @@ function _qhubHero(e) {
   const Q = window.QHub;
   const labels = [t("Download", "Download"), t("Encoding", "Encoding"),
   t("Upscaling", "Upscaling"), t("Bibliothek", "Library")];
+  if (e.raw && e.raw.reading) labels.splice(1, 2);  // nothing to encode in a chapter
   const active = e.station === "attn" ? 0 : e.station;
   const rail = Q.stations(labels.map(function (label, i) {
     return { label: label, state: i < active ? "done" : (i === active ? "active" : "todo") };
@@ -1183,6 +1193,7 @@ function updateFilterCounts() { /* the hub has no filter row */ }
 function updatePauseButton() { /* handled inside renderQueueHub */ }
 
 function parseSeasonEpisode(url) {
+  if (url.includes("#")) return window.QHub.episodeCode(url);
   const m = url.match(/staffel-(\d+)\/episode-(\d+)/i);
   if (m) return "S" + m[1] + "E" + m[2];
   const f = url.match(/filme\/film-(\d+)/i);

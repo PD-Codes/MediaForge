@@ -33,6 +33,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import os
+import re
 import time
 
 from ..media_types import COMIC_ARCHIVE_EXTS
@@ -88,6 +89,10 @@ _COMICINFO_TIME_BUDGET = 45
 _MAX_FILES = 200000
 
 
+# "<Series> - Chapter 012 [de]": the language a manga chapter is in.
+_LANG_TAG_RE = re.compile(r"\s*\[([a-z]{2,3}(?:-[a-z0-9]{2,8})?)\]$", re.I)
+
+
 def _walk_comic_files(base: Path):
     """(path, stat) for every comic file below `base`."""
     seen = 0
@@ -137,12 +142,17 @@ def _read_container(path: Path, ext: str, deadline: float):
         return "", {}, False
 
 
-def _issue_from(path: Path, st, base: Path, deadline: float) -> dict:
+def _issue_from(path: Path, st, base: Path, deadline: float, manga: bool = False) -> dict:
     """One issue row: ComicInfo if affordable, filename otherwise."""
     ext = path.suffix.lower()
     fmt, meta, meta_pending = _read_container(path, ext, deadline)
 
-    guessed = identity.parse(path.stem)
+    stem = path.stem
+    # Only for manga: a comic's trailing bracket is a story title.
+    lang_tag = _LANG_TAG_RE.search(stem) if manga else None
+    if lang_tag:
+        stem = stem[:lang_tag.start()]
+    guessed = identity.parse(stem)
 
     # Precedence for the SERIES name, highest first:
     #
@@ -193,7 +203,7 @@ def _issue_from(path: Path, st, base: Path, deadline: float) -> dict:
         "publisher": meta.get("publisher", ""),
         "writers": meta.get("writers", []),
         "characters": meta.get("characters", []),
-        "language": meta.get("language", ""),
+        "language": meta.get("language") or (lang_tag.group(1).lower() if lang_tag else ""),
         "page_count": meta.get("page_count", 0),
         "rtl": bool(meta.get("rtl")),
     }
@@ -292,10 +302,15 @@ def _issue_row(path: Path, st, fmt: str, fields: dict, meta_pending: bool) -> di
             if v not in (None, "", 0, False, []) or k in _ALWAYS_KEEP}
 
 
-def _series_key(issue) -> str:
+def _series_key(issue, manga=False) -> str:
     """Group key. Volume is part of it on purpose: a 2011 "Batman" relaunch is
     a different run from the 1940 one, and merging them produces a shelf with
-    two issue #1s and no way to tell them apart."""
+    two issue #1s and no way to tell them apart. A manga's volume is the book a
+    chapter was collected in, so there the name alone decides."""
+    if manga:
+        name = issue.get("series") or ""
+        # normalize() keeps nothing of a name written in Japanese.
+        return (identity.normalize(name) or name.casefold()) + "|"
     return identity.normalize(issue.get("series") or "") + "|" + (issue.get("volume") or "")
 
 
@@ -329,8 +344,11 @@ def _reuse_index(previous) -> dict:
     return index
 
 
-def scan_comics(base, previous=None) -> list:
+def scan_comics(base, previous=None, manga=False) -> list:
     """Index one library location. Returns a list of series dicts.
+
+    *manga*: the location holds manga only; see _series_key(). *previous* must
+    come from a scan with the same value.
 
     *previous* is this location's result of the last scan (same
     COMICS_FORMAT_VERSION; anything else must not be passed). A file whose
@@ -356,12 +374,12 @@ def scan_comics(base, previous=None) -> list:
             if old is not None:
                 issue = _issue_reused(path, st, *old)
             else:
-                issue = _issue_from(path, st, base, deadline)
+                issue = _issue_from(path, st, base, deadline, manga)
         except Exception:
             # One unreadable file must not cost the whole location.
             logger.debug("[Comics] Skipping %s", path, exc_info=True)
             continue
-        buckets.setdefault(_series_key(issue), []).append(issue)
+        buckets.setdefault(_series_key(issue, manga), []).append(issue)
 
     if not buckets:
         return []
@@ -382,7 +400,7 @@ def scan_comics(base, previous=None) -> list:
             "key": key,
             "series": series_name,
             "sort_series": identity.normalize(series_name),
-            "volume": first.get("volume") or "",
+            "volume": "" if manga else first.get("volume") or "",
             "publisher": _pick(issues, "publisher"),
             "summary": _pick(issues, "summary"),
             "year": _pick(issues, "year"),

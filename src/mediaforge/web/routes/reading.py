@@ -13,14 +13,20 @@ is the book's grouping key, and switching format keeps your place.
 """
 from flask import jsonify, request
 
+from .. import runtime_state
 from ..db import (
+    HIGHLIGHT_COLORS,
     add_reading_bookmark,
+    add_reading_highlight,
     delete_reading_bookmark,
+    delete_reading_highlight,
     delete_reading_progress,
     get_reading_progress,
     get_reading_progress_bulk,
     list_reading_bookmarks,
+    list_reading_highlights,
     save_reading_progress,
+    update_reading_highlight,
 )
 from ..request_context import get_current_user_info
 from ...logger import get_logger
@@ -34,6 +40,11 @@ _MAX_BOOK_KEY_LEN = 512
 _MAX_BULK = 200
 # A bookmark's label is the chapter it sits in, not a note the reader typed.
 _MAX_LABEL_LEN = 200
+# A range's CFI names three places. One that is cut off points nowhere, so a
+# longer one is refused instead.
+_MAX_RANGE_LEN = 1024
+_MAX_PASSAGE_LEN = 5000
+_MAX_NOTE_LEN = 5000
 
 
 def _username():
@@ -53,6 +64,18 @@ def _username():
 # had; every new save goes to the user's own row. With auth disabled the user
 # IS '' and nothing changes.
 _LEGACY_USER = ""
+
+
+def _highlight_owner():
+    """The account whose highlights this request may touch, None for nobody.
+
+    Stricter than _username(): a request whose account cannot be told must not
+    end up in the shared '' bucket, because notes are private.
+    """
+    username, _is_admin = get_current_user_info()
+    if not username and runtime_state.AUTH_ENABLED:
+        return None
+    return username or ""
 
 
 def register_reading_routes(app):
@@ -203,4 +226,72 @@ def register_reading_routes(app):
         except Exception:
             logger.exception("[Reading] Could not delete a bookmark from %s", book)
             return jsonify({"error": "could not delete"}), 500
+        return jsonify({"ok": True})
+
+    # ---- highlights and notes ------------------------------------------
+    # Private: only the account's own rows, never the legacy bucket.
+
+    @app.route("/api/reading/highlights")
+    def api_reading_highlights():
+        """GET /api/reading/highlights?book=<key> -> {highlights: [...]}"""
+        user = _highlight_owner()
+        if user is None:
+            return jsonify({"error": "login required"}), 401
+        book = str(request.args.get("book") or "")[:_MAX_BOOK_KEY_LEN]
+        return jsonify({"highlights": list_reading_highlights(book, username=user) if book else []})
+
+    @app.route("/api/reading/highlight", methods=["POST"])
+    def api_reading_highlight_save():
+        """Create {book, location, text, color, note, chapter, percent} or
+        change {id, color?, note?}. Answers {ok, id}."""
+        user = _highlight_owner()
+        if user is None:
+            return jsonify({"error": "login required"}), 401
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"error": "invalid request"}), 400
+        color, note = data.get("color"), data.get("note")
+        if color is not None and color not in HIGHLIGHT_COLORS:
+            return jsonify({"error": "unknown color"}), 400
+        # Never cut short in silence: these are the reader's own words.
+        if note is not None and (not isinstance(note, str) or len(note) > _MAX_NOTE_LEN):
+            return jsonify({"error": "note too long"}), 400
+
+        if data.get("id") is not None:
+            if type(data["id"]) is not int or not 0 < data["id"] < 2 ** 63:
+                return jsonify({"error": "invalid id"}), 400
+            if not update_reading_highlight(data["id"], color=color, note=note, username=user):
+                return jsonify({"error": "not found"}), 404
+            return jsonify({"ok": True, "id": data["id"]})
+
+        book = str(data.get("book") or "")[:_MAX_BOOK_KEY_LEN]
+        location = str(data.get("location") or "")
+        text = str(data.get("text") or "")[:_MAX_PASSAGE_LEN]
+        if (not book or not text.strip() or not location.startswith("epubcfi(")
+                or len(location) > _MAX_RANGE_LEN):
+            return jsonify({"error": "book, location and text are required"}), 400
+        try:
+            percent = float(data.get("percent") or 0)
+        except (TypeError, ValueError):
+            percent = 0.0
+        stored = add_reading_highlight(
+            book, location, text, note=note or "", color=color or HIGHLIGHT_COLORS[0],
+            chapter=str(data.get("chapter") or "")[:_MAX_LABEL_LEN],
+            percent=max(0.0, min(100.0, percent)), username=user,
+        )
+        if stored is None:
+            return jsonify({"error": "too_many"}), 409
+        return jsonify({"ok": True, "id": stored})
+
+    @app.route("/api/reading/highlight/delete", methods=["POST"])
+    def api_reading_highlight_delete():
+        """POST /api/reading/highlight/delete {id}"""
+        user = _highlight_owner()
+        if user is None:
+            return jsonify({"error": "login required"}), 401
+        data = request.get_json(silent=True)
+        row = data.get("id") if isinstance(data, dict) else None
+        if type(row) is not int or not 0 < row < 2 ** 63:
+            return jsonify({"error": "invalid id"}), 400
+        delete_reading_highlight(row, username=user)
         return jsonify({"ok": True})

@@ -22,6 +22,7 @@ import threading
 from flask import jsonify
 from flask import render_template
 from flask import request
+from flask import session
 from ..request_context import get_current_user_info as _get_current_user_info
 from .. import runtime_state
 from .. import sse_limits as _sse
@@ -49,6 +50,34 @@ _SYNCPLAY_STREAM_OK = {
 def _syncplay_enabled() -> bool:
     """Return True if the SyncPlay feature is turned on in Settings."""
     return get_setting("syncplay_enabled", "0") == "1"
+
+
+def _is_guest() -> bool:
+    """True for a visitor without a login. With authentication switched off
+    there are no accounts, so nobody is a guest."""
+    return runtime_state.AUTH_ENABLED and session.get("user_id") is None
+
+
+def _media_error(media):
+    """Error response when the caller may not play *media*, else None.
+
+    The same resolver and age gate as /api/stream/start, evaluated for the
+    acting host: guests stream with no scope or age limit of their own, so what
+    a host selects is what they are allowed to see.
+    """
+    from .stream import _age_permits_path, _resolve_media_path
+    if media is None:
+        return None
+    if not isinstance(media, dict):
+        return jsonify({"error": "invalid media"}), 400
+    if not media.get("file"):
+        return None
+    resolved = _resolve_media_path(media["file"])
+    if resolved is None:
+        return jsonify({"error": "Datei nicht gefunden"}), 404
+    if not _age_permits_path(str(resolved)):
+        return jsonify({"error": "not permitted", "code": "age_limited"}), 403
+    return None
 
 
 def _syncplay_device() -> str:
@@ -125,35 +154,36 @@ def register_syncplay_routes(app):
         """Gate the stream endpoints listed in _SYNCPLAY_STREAM_OK for
         unauthenticated requests: allow through only if the request carries a
         valid SyncPlay guest token, otherwise return 401. Runs before every
-        request but is a no-op for endpoints outside that set."""
+        request but is a no-op for endpoints outside that set.
+
+        Also the place where a guest's media ref becomes the real path: the
+        view reads the same cached JSON object that is changed here."""
         if not runtime_state.AUTH_ENABLED:
             return None
         if request.endpoint not in _SYNCPLAY_STREAM_OK:
             return None
-        from flask import session as _sess
-        if _sess.get("user_id") is not None:
-            return None  # logged-in user
         from .. import syncplay_rooms as sp
-        _guest = _sess.get("sp_guest", "")
-        if _syncplay_enabled() and sp.valid_token(_guest):
-            # A guest token is permission to watch what the room is watching --
-            # not a library-wide read pass. api_stream_start takes the path
-            # from the request body, so without this check a guest who joined
-            # an open room could stream any file inside the library roots whose
-            # path they knew or guessed.
-            if request.endpoint == "api_stream_start":
-                _wanted = ((request.get_json(silent=True) or {}).get("path") or "").strip()
-                _room_file = sp.media_file_for_token(_guest)
-                if not _room_file or not _wanted:
-                    return jsonify({"error": "no media selected in this room"}), 403
-                try:
-                    from pathlib import Path as _P
-                    if _P(_wanted).resolve() != _P(_room_file).resolve():
-                        return jsonify({"error": "not the file this room is watching"}), 403
-                except OSError:
-                    return jsonify({"error": "invalid path"}), 400
-            return None  # valid SyncPlay guest
-        return jsonify({"error": "authentication required"}), 401
+        _logged_in = session.get("user_id") is not None
+        _guest = session.get("sp_guest", "")
+        if not _logged_in and not (_syncplay_enabled() and sp.valid_token(_guest)):
+            return jsonify({"error": "authentication required"}), 401
+        if request.endpoint != "api_stream_start":
+            return None
+        # A guest token is permission to watch what the room is watching --
+        # not a library-wide read pass. api_stream_start takes the path from
+        # the request body, so a guest may only name the room's current ref.
+        _body = request.get_json(force=True, silent=True)
+        if not isinstance(_body, dict):
+            return None if _logged_in else (jsonify({"error": "no media selected in this room"}), 403)
+        # Somebody who joined as a guest and logged in since still holds a ref;
+        # the view then applies the limits of their account.
+        _member = str(_body.get("syncplay_token") or "") if _logged_in else _guest
+        _room_file = sp.file_for_media_ref(_member, _body.get("path"))
+        if _room_file:
+            _body["path"] = _room_file
+        elif not _logged_in:
+            return jsonify({"error": "not the file this room is watching"}), 403
+        return None
     @app.route("/api/syncplay/config", methods=["GET"])
     def api_syncplay_config():
         """Serve GET /api/syncplay/config: whether SyncPlay is enabled + the
@@ -163,6 +193,7 @@ def register_syncplay_routes(app):
         return jsonify({
             "enabled": _syncplay_enabled(),
             "username": user or "",
+            "is_guest": _is_guest(),
             # Same rule as /api/syncplay/close-room, which this flag shows the
             # "Close" buttons for: the instance owner only (is_admin is True
             # with auth off).
@@ -172,7 +203,8 @@ def register_syncplay_routes(app):
     def api_syncplay_join():
         """Serve POST /api/syncplay/join: create or join a room by name,
         assigning a session token for the caller (host if the room is new).
-        Called from static/syncplay_page.js's `S.join()`."""
+        A visitor without a login needs the `code` of a live invite. Called
+        from static/syncplay_page.js's `S.join()`."""
         from .. import syncplay_rooms as sp
         if not _syncplay_enabled():
             return jsonify({"error": "SyncPlay ist deaktiviert"}), 403
@@ -182,19 +214,21 @@ def register_syncplay_routes(app):
             return jsonify({"error": "room fehlt"}), 400
         # Logged-in users keep their name; guests pass one or get a Guest tag.
         user, _ = _get_current_user_info()
-        is_guest = not user
+        is_guest = _is_guest()
         name = (data.get("username") or user or "").strip()
         try:
             token, _r, snap = sp.join(room, name, is_guest, _syncplay_device(),
                                       ip=request.remote_addr or "",
-                                      password=(data.get("password") or None))
+                                      password=(data.get("password") or None),
+                                      code=str(data.get("code") or ""))
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
+        except sp.InviteRequired as exc:
+            return jsonify({"error": str(exc), "code": "invite_required"}), 403
         except sp.RoomError as exc:
             return jsonify({"error": str(exc)}), 403
         if is_guest:
-            from flask import session as _sess
-            _sess["sp_guest"] = token
+            session["sp_guest"] = token
         _sp_persist()
         _report_syncplay_join()
         return jsonify({"token": token, "snapshot": snap})
@@ -376,7 +410,7 @@ def register_syncplay_routes(app):
         data = request.get_json(silent=True) or {}
         invite = sp.create_invite(
             (data.get("token") or "").strip(),
-            minutes=int(data.get("minutes") or 60),
+            minutes=int(data.get("minutes") or sp.INVITE_MINUTES),
             uses=(int(data["uses"]) if str(data.get("uses") or "").isdigit() else None),
         )
         if not invite:
@@ -425,10 +459,18 @@ def register_syncplay_routes(app):
         """Serve POST /api/syncplay/episode: host announces the currently
         selected media/episode (optionally starting a synced countdown before
         it plays). Called from static/syncplay_page.js's `_pick()` (episode
-        picker) and `_onEnded()` (auto-advance to the next episode)."""
+        picker) and `_onEnded()` (auto-advance to the next episode).
+
+        Needs a login on top of the host token: the file is checked against
+        the limits of the acting account, and without one there are none."""
         from .. import syncplay_rooms as sp
+        if _is_guest():
+            return jsonify({"error": "not host or no session"}), 403
         data = request.get_json(silent=True) or {}
         token = (data.get("token") or "").strip()
+        denied = _media_error(data.get("media"))
+        if denied:
+            return denied
         cd = data.get("countdown")
         if cd:
             ok = sp.start_countdown(token, data.get("media"), int(cd))
@@ -451,30 +493,21 @@ def register_syncplay_routes(app):
         """Serve POST /api/syncplay/leave: remove the caller from their room.
         Called from static/syncplay_page.js's `S.leave()` via `_beacon()`."""
         from .. import syncplay_rooms as sp
-        from flask import session as _sess
         data = request.get_json(silent=True) or {}
         sp.leave((data.get("token") or "").strip())
-        _sess.pop("sp_guest", None)
+        session.pop("sp_guest", None)
         return jsonify({"ok": True})
     @app.route("/api/syncplay/rooms", methods=["GET"])
     def api_syncplay_rooms():
         """Serve GET /api/syncplay/rooms: list open SyncPlay rooms for the
-        lobby directory. Called from static/syncplay_page.js's `_loadRooms()`."""
-        from flask import session as _sess
+        lobby directory. Called from static/syncplay_page.js's `_loadRooms()`.
+
+        Login-exempt because the lobby page polls it for guests too; they
+        always get an empty list -- an invite names the one room they may see."""
         from .. import syncplay_rooms as sp
-        if not _syncplay_enabled():
+        if not _syncplay_enabled() or _is_guest():
             return jsonify({"rooms": []})
-        rooms = sp.list_rooms()
-        # This endpoint is login-exempt so the lobby works for invited guests,
-        # and it used to hand out the host's username and the title everyone is
-        # watching to anyone who asked. Callers who are neither logged in nor a
-        # room member get the bare directory: name, size, password flag.
-        _known = _sess.get("user_id") is not None or sp.valid_token(_sess.get("sp_guest", ""))
-        if not _known:
-            rooms = [{"name": r["name"], "count": r["count"],
-                      "has_password": r["has_password"], "locked": r["locked"]}
-                     for r in rooms]
-        return jsonify({"rooms": rooms})
+        return jsonify({"rooms": sp.list_rooms()})
     @app.route("/api/syncplay/close-room", methods=["POST"])
     def api_syncplay_close_room():
         """Serve POST /api/syncplay/close-room: force-close a room by name

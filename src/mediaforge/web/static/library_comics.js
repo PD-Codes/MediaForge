@@ -1,8 +1,9 @@
 // ============================================================
-// Library — Comics
+// Library — Comics and Manga
 // ============================================================
-// The comic shelf. Depends on library_core.js (see the contract in its
-// header) and is loaded BEFORE it, because the core's init runs on parse.
+// The comic shelf, and the manga shelf with chapters instead of issues.
+// Depends on library_core.js (see the contract in its header) and is loaded
+// BEFORE it, because the core's init runs on parse.
 //
 // Unit of display is the SERIES, not the issue: a run of "Batman" is 200
 // files that belong together, and 200 cards is a directory listing rather
@@ -15,6 +16,7 @@
 // the card, not hidden until the reader fails.
 
 var LIB_KIND      = "comic";
+if (window.libPageKind === "manga") LIB_KIND = "manga";
 var LIB_SORT_KEYS = ["name", "size", "issues"];
 
 var _libOpenSeriesKey = null;   // key of the currently expanded series
@@ -66,7 +68,50 @@ var _libComicCollator = new Intl.Collator("de", { sensitivity: "base" });
 // libToggleSeries().
 var _libPaintedComics = [];
 
+// ---- Wording ----
+
+// One text for the comic shelf, one for the manga shelf.
+function libK(comic, manga) { return LIB_KIND === "manga" ? manga : comic; }
+
 // ---- Data ----
+
+function libReaderTitle(series, issue) {
+  return (series.series || "") + (issue.number ? " #" + issue.number : "");
+}
+
+// Downloads name every language but English in the file, so no language on a
+// manga chapter means English.
+function libChapterLang(issue) { return (issue.language || "en").toLowerCase(); }
+
+function libHasLanguages(series) {
+  var issues = series.issues || [];
+  return LIB_KIND === "manga" && issues.some(function (i) {
+    return libChapterLang(i) !== libChapterLang(issues[0]);
+  });
+}
+
+function libLangBadge(issue) {
+  return '<span class="mf-format-badge" title="' + libEscAttr(t("Sprache", "Language")) + '">' +
+    libEsc(libChapterLang(issue).toUpperCase()) + "</span>";
+}
+
+// The series a file belongs to, as the reader's list of what comes next: the
+// order of the opened series, and on the manga shelf only its own language.
+function libChaptersAround(path) {
+  var found = [];
+  libFlattenComics(libLocations).some(function (it) {
+    var issues = it.series.issues || [];
+    var own = issues.find(function (i) { return i.path === path; });
+    if (!own) return false;
+    found = issues.filter(function (i) {
+      return LIB_KIND !== "manga" || libChapterLang(i) === libChapterLang(own);
+    }).map(function (i) {
+      return { path: i.path, ext: i.ext || "cbz", title: libReaderTitle(it.series, i), key: i.key || "" };
+    });
+    return true;
+  });
+  return found;
+}
 
 function libFlattenComics(locations) {
   var items = [];
@@ -110,7 +155,8 @@ function libSortIssues(items) {
       // newest-first is what people actually want from a flat list.
       v = (a.issue.added_at || 0) - (b.issue.added_at || 0);
     } else {
-      var s = _libComicCollator.compare(a.series.sort_series || "", b.series.sort_series || "");
+      var s = _libComicCollator.compare(a.series.sort_series || a.series.series || "",
+                                        b.series.sort_series || b.series.series || "");
       if (s !== 0) { v = s; }
       else {
         // Inside one series, reading order beats alphabetical: "10" after "9".
@@ -258,7 +304,7 @@ function libPaintSummaryPills() {
   if (seriesCount) parts.push('<span class="lib-summary-pill"><b>' + seriesCount + '</b> ' +
                                libEsc(t("Reihen", "Series")) + "</span>");
   if (issues) parts.push('<span class="lib-summary-pill lib-summary-pill--issues"><b>' + issues + "</b> " +
-                         libEsc(t("Ausgaben", "Issues")) + "</span>");
+                         libEsc(libK(t("Ausgaben", "Issues"), t("Kapitel", "Chapters"))) + "</span>");
   // Only shown when there is something to act on -- a pill reading "0 need
   // preparing" is noise on every library that has no CBR at all.
   if (pending) parts.push('<span class="lib-summary-pill lib-summary-pill--pending"><b>' + pending + "</b> " +
@@ -442,11 +488,13 @@ function libPaintComics(items) {
         // Same reasoning as the book shelf: an empty list during a scan is
         // not a finding, and "no comics found" reads like one.
         "<p>" + libEsc(libSearchQuery
-          ? t("Keine Comics gefunden.", "No comics found.")
+          ? libK(t("Keine Comics gefunden.", "No comics found."), t("Keine Manga gefunden.", "No manga found."))
           : (window.libIsScanning
              ? t("Bibliothek wird eingelesen …", "Reading the library …")
-             : t("Keine Comics gefunden. Lege CBZ-, CBR-, CBT-, CB7-, CBA- oder PDF-Dateien in einen Pfad, der der Comic-Mediathek zugeordnet ist — am besten ein Ordner je Reihe.",
-                 "No comics found. Put CBZ, CBR, CBT, CB7, CBA or PDF files into a path assigned to the comic library — one folder per series works best."))) + "</p>";
+             : libK(t("Keine Comics gefunden. Lege CBZ-, CBR-, CBT-, CB7-, CBA- oder PDF-Dateien in einen Pfad, der der Comic-Mediathek zugeordnet ist — am besten ein Ordner je Reihe.",
+                 "No comics found. Put CBZ, CBR, CBT, CB7, CBA or PDF files into a path assigned to the comic library — one folder per series works best."),
+                    t("Keine Manga gefunden. Lege CBZ-, CBR-, CBT-, CB7-, CBA- oder PDF-Dateien in einen Pfad, der der Manga-Mediathek zugeordnet ist — am besten ein Ordner je Reihe.",
+                      "No manga found. Put CBZ, CBR, CBT, CB7, CBA or PDF files into a path assigned to the manga library — one folder per series works best.")))) + "</p>";
     }
     libRenderPagination(0);
     return;
@@ -505,7 +553,8 @@ function libPaintIssues(items) {
     listEl.hidden = true;
     if (emptyEl) {
       emptyEl.hidden = false;
-      emptyEl.innerHTML = "<p>" + libEsc(t("Keine Ausgaben gefunden.", "No issues found.")) + "</p>";
+      emptyEl.innerHTML = "<p>" + libEsc(libK(t("Keine Ausgaben gefunden.", "No issues found."),
+                                                 t("Keine Kapitel gefunden.", "No chapters found."))) + "</p>";
     }
     libRenderPagination(0);
     return;
@@ -543,7 +592,7 @@ function libRenderIssueCard(it, pfx) {
          ' data-comic-path="' + libEscAttr(issue.path || "") + '"' +
          ' data-comic-ext="' + libEscAttr((issue.ext || "").replace(/^\./, "")) + '"' +
          ' data-comic-key="' + libEscAttr(issue.key || "") + '"' +
-         ' data-comic-title="' + libEscAttr((it.series.series || "") + (issue.number ? " #" + issue.number : "")) + '">');
+         ' data-comic-title="' + libEscAttr(libReaderTitle(it.series, issue)) + '">');
   h.push('<div class="mf-poster-art" data-comic-title="' + libEscAttr(it.series.series || "") + '"' +
          (cover ? ' data-cover-src="' + libEscAttr(cover.split("&v=")[0]) + '"' : "") + '>');
   if (cover) {
@@ -571,6 +620,7 @@ function libRenderIssueCard(it, pfx) {
          libEsc(libIssueCardTitle(it)) + "</div>");
   h.push('<div class="mf-comic-sub">' + libEsc(it.series.series || "") + "</div>");
   h.push('<div class="mf-comic-facts">');
+  if (libHasLanguages(it.series)) h.push(libLangBadge(issue));
   h.push('<span class="mf-format-badge">' + libEsc(issue.format_label || "") + "</span>");
   h.push('<span class="lib-badge lib-badge-size">' + libEsc(libFmtSize(issue.size || 0)) + "</span>");
   h.push("</div></div></div>");
@@ -587,7 +637,7 @@ function libRenderIssueListRow(it, pfx) {
          ' data-comic-path="' + libEscAttr(issue.path || "") + '"' +
          ' data-comic-ext="' + libEscAttr((issue.ext || "").replace(/^\./, "")) + '"' +
          ' data-comic-key="' + libEscAttr(issue.key || "") + '"' +
-         ' data-comic-title="' + libEscAttr((it.series.series || "") + (issue.number ? " #" + issue.number : "")) + '">');
+         ' data-comic-title="' + libEscAttr(libReaderTitle(it.series, issue)) + '">');
   h.push('<div class="lib-row-left">');
   h.push('<span class="mf-comic-issue-num">' + libEsc(issue.number ? "#" + issue.number : "—") + "</span>");
   h.push('<div class="lib-info-col"><div class="lib-info-main">');
@@ -595,6 +645,7 @@ function libRenderIssueListRow(it, pfx) {
   h.push('</div><div class="lib-info-meta"><span class="mf-comic-sub">' +
          libEsc(it.series.series || "") + "</span></div></div></div>");
   h.push('<div class="lib-row-right">');
+  if (libHasLanguages(it.series)) h.push(libLangBadge(issue));
   h.push('<span class="mf-format-badge">' + libEsc(issue.format_label || "") + "</span>");
   h.push('<span class="lib-badge lib-badge-size">' + libEsc(libFmtSize(issue.size || 0)) + "</span>");
   if (issue.needs_conversion) {
@@ -613,7 +664,8 @@ function libReadIssue(ev, pfx) {
   window.openReader(el.getAttribute("data-comic-path") || "",
                     el.getAttribute("data-comic-ext") || "cbz",
                     el.getAttribute("data-comic-title") || "",
-                    el.getAttribute("data-comic-key") || "");
+                    el.getAttribute("data-comic-key") || "",
+                    libChaptersAround(el.getAttribute("data-comic-path")));
 }
 
 function libIssueCardKey(ev, pfx) {
@@ -627,8 +679,10 @@ function libIssueCardKey(ev, pfx) {
 function libPendingBadge(series) {
   if (!series.needs_conversion_count) return "";
   return '<span class="lib-badge lib-badge-pending" title="' +
-    libEscAttr(t("Diese Ausgaben müssen einmalig vorbereitet werden, bevor sie sich öffnen lassen.",
-                 "These issues have to be prepared once before they can be opened.")) + '">' +
+    libEscAttr(libK(t("Diese Ausgaben müssen einmalig vorbereitet werden, bevor sie sich öffnen lassen.",
+                      "These issues have to be prepared once before they can be opened."),
+                    t("Diese Kapitel müssen einmalig vorbereitet werden, bevor sie sich öffnen lassen.",
+                      "These chapters have to be prepared once before they can be opened."))) + '">' +
     series.needs_conversion_count + " " + libEsc(t("vorzubereiten", "to prepare")) + "</span>";
 }
 
@@ -676,7 +730,8 @@ function libRenderComicCard(it, pfx, showVol) {
   if (sub) h.push('<div class="mf-comic-sub">' + libEsc(sub) + "</div>");
   h.push('<div class="mf-comic-facts">');
   h.push('<span class="lib-badge">' + (s.issue_count || 0) + " " +
-         libEsc(s.issue_count === 1 ? t("Ausgabe", "issue") : t("Ausgaben", "issues")) + "</span>");
+         libEsc(s.issue_count === 1 ? libK(t("Ausgabe", "issue"), t("Kapitel", "chapter"))
+                                    : libK(t("Ausgaben", "issues"), t("Kapitel", "chapters"))) + "</span>");
   h.push('<span class="lib-badge lib-badge-size">' + libEsc(libFmtSize(s.total_size || 0)) + "</span>");
   h.push(libPendingBadge(s));
   if (showVol) h.push(volTagHtml(it.cpLabel));
@@ -721,8 +776,9 @@ function libRenderComicDetail(it, pfx) {
   }
 
   h.push('<div class="mf-comic-issues">');
+  var showLang = libHasLanguages(s);
   (s.issues || []).forEach(function (issue) {
-    h.push(libRenderIssueRow(issue, s));
+    h.push(libRenderIssueRow(issue, s, showLang));
   });
   h.push("</div></div>");
   return h.join("");
@@ -744,7 +800,7 @@ function libIssueLabel(issue) {
   return norm(stem) === norm(num) ? "" : file;
 }
 
-function libRenderIssueRow(issue, series) {
+function libRenderIssueRow(issue, series, showLang) {
   var label = issue.number ? "#" + issue.number : t("ohne Nummer", "no number");
   var name = libIssueLabel(issue);
   var h = [];
@@ -761,6 +817,7 @@ function libRenderIssueRow(issue, series) {
   }
   h.push("</div></div></div>");
   h.push('<div class="lib-row-right">');
+  if (showLang) h.push(libLangBadge(issue));
   h.push('<span class="mf-format-badge">' + libEsc(issue.format_label || "") + "</span>");
   if (issue.page_count) {
     h.push('<span class="lib-badge">' + issue.page_count + " " + libEsc(t("S.", "pp.")) + "</span>");
@@ -774,7 +831,7 @@ function libRenderIssueRow(issue, series) {
          ' data-comic-path="' + libEscAttr(issue.path) + '"' +
          ' data-comic-ext="' + libEscAttr((issue.ext || "").replace(/^\./, "")) + '"' +
          ' data-comic-key="' + libEscAttr(issue.key || "") + '"' +
-         ' data-comic-title="' + libEscAttr((series.series || "") + (issue.number ? " #" + issue.number : "")) + '">' +
+         ' data-comic-title="' + libEscAttr(libReaderTitle(series, issue)) + '">' +
          '<svg viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg></button>');
   if (issue.needs_conversion) {
     h.push('<span class="lib-badge lib-badge-pending" title="' +
@@ -828,5 +885,5 @@ function libReadComic(ev, btn) {
   var title = btn.getAttribute("data-comic-title") || "";
   var key = btn.getAttribute("data-comic-key") || "";
   if (typeof window.openReader !== "function") return;
-  window.openReader(path, ext, title, key);
+  window.openReader(path, ext, title, key, libChaptersAround(path));
 }

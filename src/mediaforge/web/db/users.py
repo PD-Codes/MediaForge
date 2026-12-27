@@ -284,6 +284,10 @@ def delete_user(user_id):
             # otherwise inherit the deleted account's permissions -- the worst
             # variant of this bug, since it silently grants access.
             "DELETE FROM user_group_members WHERE user_id = ?",
+            "DELETE FROM devinfo_user_read WHERE user_id = ?",
+            # Kept by name: the next account called that would read these notes.
+            *("DELETE FROM reading_%s WHERE username = (SELECT username FROM users WHERE id = ?)" % kind
+              for kind in ("progress", "bookmarks", "highlights")),
         ):
             try:
                 conn.execute(stmt, (user_id,))

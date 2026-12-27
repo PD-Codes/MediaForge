@@ -5,12 +5,8 @@
 // keeps it non-dismissible, and on confirm marks every post it showed as read
 // before sending the user to the Dev Infos page to read the whole thing.
 //
-// Deliberately different from devinfo_banner.js next to it: the banner is
-// dismissed client-side and remembered in localStorage, which means "I clicked
-// it away on this browser". An important notice is the one thing that must not
-// be silenced that cheaply, so its only off-switch is the server-side read
-// state -- clearing the browser or opening the page elsewhere shows it again
-// until the post is genuinely marked read.
+// The only way past it is the confirm button: no close button, no Escape, no
+// click on the backdrop.
 
 (function devInfoImportantModal() {
   const overlay = document.getElementById("devinfoImportantOverlay");
@@ -20,6 +16,7 @@
   if (!confirmBtn) return;
 
   const devinfosUrl = overlay.getAttribute("data-devinfos-url") || "/devinfos";
+  const text = overlay.querySelector(".devinfo-important-scroll");
 
   // Every post the dialog is showing -- confirming acknowledges all of them,
   // which is why they are shown together in one dialog rather than queued.
@@ -33,19 +30,25 @@
   const previousFocus = document.activeElement;
   overlay.hidden = false;
   document.body.classList.add("modal-open");
-  // Focus the only control, so keyboard and screen-reader users land on it
-  // instead of somewhere behind the overlay.
-  try { confirmBtn.focus({ preventScroll: true }); } catch (e) { confirmBtn.focus(); }
+  // The text, not the button: arrow keys and PageDown scroll a long notice at
+  // once, and an Enter meant for the search field cannot confirm it unread.
+  text.focus({ preventScroll: true });
+  text.style.outline = "none"; // no frame around it until the keyboard is used
 
   // ---- keep focus inside --------------------------------------------------
-  // One focusable element, so the trap is simply "Tab goes back to it".
+  // Text, its links and the button; Tab wraps around at both ends.
   // Escape is swallowed on purpose: there is no dismiss path, and letting Esc
   // close the overlay while the post stays unread would leave the page in a
   // state the server still considers unacknowledged.
   function onKeydown(e) {
+    text.style.outline = "";
     if (e.key === "Tab") {
-      e.preventDefault();
-      confirmBtn.focus();
+      const stops = overlay.querySelectorAll('[tabindex="0"], a[href], button:not([disabled])');
+      const edge = e.shiftKey ? stops[0] : stops[stops.length - 1];
+      if (document.activeElement === edge || !overlay.contains(document.activeElement)) {
+        e.preventDefault();
+        (e.shiftKey ? stops[stops.length - 1] : stops[0]).focus();
+      }
     } else if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();

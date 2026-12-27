@@ -13,6 +13,7 @@
      New this week      — every enabled source, interleaved
      Popular right now  — same
      Movies             — whatever did not already appear above
+     Manga / Books      — only while a module feeds them (READING_ROWS)
 
    The rows are built by GET /api/home-feed (one request, not eleven) and
    GET /api/home-feed/personal. The server owns *which* items end up in
@@ -38,7 +39,10 @@
   const I18N = window.__HOME_I18N || {};
   function HT(key) { return I18N[key] || key; }
 
-  const DISCOVERY_ROWS = ["new", "popular", "movies"];
+  // One row per reading media type, named like the type. The server lists them
+  // in the layout only while an enabled source of that type exists.
+  const READING_ROWS = ["manga", "books"];
+  const DISCOVERY_ROWS = ["new", "popular", "movies"].concat(READING_ROWS);
   const PERSONAL_ROWS = ["continue", "watchlist", "library", "upcoming", "gaps"];
   // Filled from /api/home-feed's `config`: which rows this account wants, in
   // which order (Settings -> Start Page, or the "Customise" button here).
@@ -53,6 +57,8 @@
     new: "feedNewGrid",
     popular: "feedPopularGrid",
     movies: "feedMoviesGrid",
+    manga: "feedMangaGrid",
+    books: "feedBooksGrid",
   };
   let ROW_MAX = 30;
   const PREF_KEY = "home_feed_filters";
@@ -138,11 +144,18 @@
     return src ? !!src.enabled : true;
   }
 
+  function isReading(type) { return READING_ROWS.indexOf(type) !== -1; }
+
+  /** A search-only module declares "manga" too, but has no card to filter. */
+  function typeHasRow(type) {
+    return !isReading(type) || layout.order.indexOf(type) !== -1;
+  }
+
   function availableTypes() {
     const seen = {};
     sources.forEach(function (s) {
       if (!s.enabled) return;
-      (s.types || []).forEach(function (ty) { seen[ty] = true; });
+      (s.types || []).forEach(function (ty) { if (typeHasRow(ty)) seen[ty] = true; });
     });
     return seen;
   }
@@ -239,6 +252,9 @@
     let ty = "";
     if (types.series) ty += msItem("series", HT("series"), typeOn("series"), false, "", "");
     if (types.movies) ty += msItem("movies", HT("movies"), typeOn("movies"), false, "", "");
+    READING_ROWS.forEach(function (key) {
+      if (types[key]) ty += msItem(key, HT(key), typeOn(key), false, "", "");
+    });
     if (types.adult) {
       // With an age ceiling in force the 18+ source is never fetched at all
       // (routes/browse.py drops it before the request goes out), so the entry
@@ -482,7 +498,7 @@
   };
 
   function rowVisible(row) {
-    if (DASH_CARD_ROWS[row]) return false;
+    if (DASH_CARD_ROWS[row] || !typeHasRow(row)) return false;
     return layout.hidden.indexOf(row) === -1;
   }
 
@@ -521,6 +537,11 @@
    *  again once the library index lands. */
   function statusAllows(item) {
     if (!offStatus.library && !offStatus.autosync) return true;   // both on
+    if (isReading(item.media_type)) {
+      // By URL only, like the badge: a job of the same name is the anime's.
+      return !(offStatus.library && mfOnReadingShelf(item.media_type, item.title)) &&
+        !(offStatus.autosync && window.mfCardOnAutoSync({ url: item.url }));
+    }
     if (offStatus.library && typeof window.mfCardInLibrary === "function" &&
         window.mfCardInLibrary(item)) {
       return false;
@@ -530,6 +551,31 @@
       return false;
     }
     return true;
+  }
+
+  // ------------------------------------------------------------ manga, books
+  /** renderBrowseCards() without its two video-only halves: the library badge
+      from the video folders and the TMDB/provider lookup, both of which would
+      answer for the anime of the same name. */
+  function renderReadingCards(grid, list) {
+    grid.innerHTML = "";
+    list.forEach(function (item) {
+      const card = document.createElement("div");
+      card.className = "browse-card";
+      card.dataset.url = item.url;
+      card.onclick = function () { openSeries(item.url); };
+      card.innerHTML =
+        '<img alt="" loading="lazy" decoding="async">' +
+        '<div class="browse-info"><div class="browse-title">' + mfEscape(item.title) + "</div>" +
+        '<div class="browse-genre">' + mfEscape(item.genre || "") + "</div></div>";
+      _showPoster(card.querySelector("img"), item.poster_url);
+      if (mfOnReadingShelf(item.media_type, item.title)) _attachDownloadedBadge(card);
+      addSyncBadge(card, item.url);
+      grid.appendChild(card);
+      renderBrowseHoverCards(card, null,
+        String(item.genre || "").split(",").map(function (g) { return g.trim(); }).filter(Boolean),
+        item.fsk);
+    });
   }
 
   function showSection(row, visible) {
@@ -640,9 +686,13 @@
       const key = rowKey(list);
       if (onlyChanged && key !== null && grid._mfFeedKey === key &&
           grid.children.length === list.length) return;
-      renderBrowseCards(grid, list, {
-        skipTmdb: list.every(function (i) { return i.media_type === "adult"; }),
-      });
+      if (isReading(row)) {
+        renderReadingCards(grid, list);
+      } else {
+        renderBrowseCards(grid, list, {
+          skipTmdb: list.every(function (i) { return i.media_type === "adult"; }),
+        });
+      }
       addSourcePills(grid, list);
       grid._mfFeedKey = key;
     });
@@ -993,6 +1043,7 @@
     rowState[row] = "loading";
     const grid = showSection(row, true);
     if (grid && !grid.children.length) renderSkeletons(grid, 12);
+    if (isReading(row)) await loadDownloadedFolders();
     try {
       // pool=1: ask for MORE cards than the row shows. Switching a source chip
       // off filters client-side, and without a reserve the row simply got
@@ -1058,10 +1109,11 @@
    *  re-render. Only the surplus is prewarmed: the visible cards are already
    *  being enriched by the observer, and asking for them here would double the
    *  requests to save nothing. Adult cards are skipped for the same reason
-   *  renderRows() passes skipTmdb for them -- they are not in TMDB.
+   *  renderRows() passes skipTmdb for them -- they are not in TMDB. Neither
+   *  are manga and books.
    */
   function prewarmRowMetadata(row) {
-    if (typeof window.mfPrewarmTmdb !== "function") return;
+    if (isReading(row) || typeof window.mfPrewarmTmdb !== "function") return;
     const pool = rows[row] || [];
     if (pool.length <= ROW_MAX) return;      // nothing held back
     const titles = [];

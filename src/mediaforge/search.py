@@ -25,8 +25,10 @@ from bs4 import BeautifulSoup
 
 try:
     from .config import GLOBAL_SESSION, aniworld_saved_path, logger
+    from .home_feed import FEED_TYPES
 except ImportError:
     from mediaforge.config import GLOBAL_SESSION, aniworld_saved_path, logger
+    from mediaforge.home_feed import FEED_TYPES
 
 SEARCH_URL = "https://aniworld.to/api/search/suggest"
 NEW_EPISODES_URL = "https://aniworld.to/neue-episoden"
@@ -927,8 +929,8 @@ def register_search_source(item_id: str, site_id: str, search_fn, label: str | N
       existing key. Either way the source defaults to *on*: it was installed
       on purpose.
     - ``media_types``: what this source publishes -- any of ``"movies"``,
-      ``"series"``, ``"adult"``. Optional; omitting it means "both films and
-      series", which is the safe default (a source asked about something it
+      ``"series"``, ``"adult"``, ``"manga"``, ``"books"``. Optional; omitting
+      it means "both films and series", which is the safe default (a source asked about something it
       does not have simply returns nothing, whereas a source left out of a
       lookup looks broken). Used where a lookup already knows what it is after
       and should not spend a request on a source that cannot have it -- the
@@ -958,7 +960,7 @@ def register_search_source(item_id: str, site_id: str, search_fn, label: str | N
         if entry["site_id"] == site_id and existing_id != item_id:
             raise ValueError(f"register_search_source: site id already registered: {site_id!r}")
     _clean_types = tuple(
-        t for t in (media_types or ()) if t in ("movies", "series", "adult"))
+        t for t in (media_types or ()) if t in FEED_TYPES)
     _EXTRA_SEARCH_SOURCES[item_id] = {
         "site_id": site_id,
         "search_fn": search_fn,

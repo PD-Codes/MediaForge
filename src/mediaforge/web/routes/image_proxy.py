@@ -225,8 +225,17 @@ def _module_item_enabled(item_id: str) -> bool:
         return False
 
 
-def _image_host_allowed(netloc: str) -> bool:
-    host = (netloc or "").lower().split(":")[0]
+def _image_host_allowed(url: str) -> bool:
+    """Whether the proxy may fetch the http(s) image *url* from its host."""
+    try:
+        parsed = _up_img.urlsplit(url or "")
+        host = parsed.hostname or ""
+    except ValueError:
+        return False
+    # "https://allowed.example:x@other.example/" goes to other.example, and
+    # HTTP clients disagree on which side of a backslash the host is.
+    if parsed.scheme not in ("http", "https") or "@" in parsed.netloc or "\\" in parsed.netloc:
+        return False
     if host in _ALLOWED_IMAGE_HOSTS or host.removeprefix("www.") in _ALLOWED_IMAGE_HOSTS:
         return True
     if any(host == d or host.endswith("." + d) for d in _ALLOWED_IMAGE_DOMAINS):
@@ -317,13 +326,10 @@ def ensure_image_cache_cleanup():
 
 def _img_upstream_headers(raw_url: str) -> dict:
     """Referer + Accept so CDNs don't drop requests that look like off-site hotlinks."""
-    from urllib.parse import urlparse as _urlp_img
-
     try:
-        netloc = _urlp_img(raw_url).netloc.lower()
-    except Exception:
+        host = (_up_img.urlsplit(raw_url).hostname or "").removeprefix("www.")
+    except ValueError:
         return {}
-    host = netloc.removeprefix("www.")
     referer_by_host = {
         "filmpalast.to": "https://filmpalast.to/",
         "s.to": "https://serienstream.to/",
@@ -338,6 +344,25 @@ def _img_upstream_headers(raw_url: str) -> dict:
         "Referer": ref,
         "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
     }
+
+
+def _pinned_addresses(url: str) -> str:
+    """libcurl RESOLVE entry tying the URL's host to addresses checked right now.
+
+    libcurl opens its own sockets, out of reach of netguard.public_only().
+    """
+    import socket
+
+    from ...netguard import forbidden_ip
+
+    parts = _up_img.urlsplit(url)
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    addrs = {info[4][0]: None for info in
+             socket.getaddrinfo(parts.hostname, port, 0, socket.SOCK_STREAM)}
+    if any(forbidden_ip(a) for a in addrs):
+        raise PermissionError("host resolves to a forbidden address")
+    return "%s:%d:%s" % (parts.hostname, port, ",".join(
+        "[%s]" % a if ":" in a else a for a in addrs))
 
 
 def _img_fetch_with_retries(raw_url: str):
@@ -380,20 +405,27 @@ def _img_fetch_with_retries(raw_url: str):
     # original URL. stream_proxy._CheckedRedirectHandler solves the same
     # problem for the stream proxy; this is that check, for a client library
     # that has no handler to hook into.
+    #
+    # is_safe_url() resolves the name and the client would resolve it again, so
+    # each client is also held to addresses checked for this very request.
+    from ...netguard import public_only as _public_only
     from ..stream_proxy import is_safe_url as _safe
 
     try:
+        from curl_cffi import CurlOpt as _CurlOpt  # type: ignore
         from curl_cffi import requests as _curl_requests  # type: ignore
 
         def _fetch_one(url):
             return _curl_requests.get(
                 url, timeout=_IMG_FETCH_TIMEOUT, headers=headers,
                 impersonate="chrome120", allow_redirects=False,
+                curl_options={_CurlOpt.RESOLVE: [_pinned_addresses(url)]},
             )
     except Exception:
         def _fetch_one(url):
-            return _rq.get(url, timeout=_IMG_FETCH_TIMEOUT, headers=headers,
-                           allow_redirects=False)
+            with _public_only():
+                return _rq.get(url, timeout=_IMG_FETCH_TIMEOUT, headers=headers,
+                               allow_redirects=False)
 
     def _do_get():
         url = raw_url
@@ -438,12 +470,31 @@ def _img_fetch_with_retries(raw_url: str):
             raise last_exc from None
 
 
+# The only types the proxy delivers. Raster formats: an SVG is a document that
+# can run script on our origin.
+_IMAGE_TYPES = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp",
+                "image/gif": ".gif", "image/avif": ".avif"}
+
+
+def _raster_type(content_type) -> "str | None":
+    """The deliverable media type for an upstream Content-Type, or None."""
+    ct = (content_type or "image/jpeg").split(";")[0].strip().lower()
+    if ct == "image/jpg":  # unregistered, but common on WordPress-like sites
+        ct = "image/jpeg"
+    return ct if ct in _IMAGE_TYPES else None
+
+
+def _harden_image_response(r):
+    r.headers["Cache-Control"] = "public, max-age=604800"  # 7 days browser cache
+    r.headers["X-Content-Type-Options"] = "nosniff"
+    r.headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
+    return r
+
+
 def _img_cache_path(url: str, content_type: str = "image/jpeg") -> _Path:
     """Return the cache file path for a given URL."""
     url_hash = _hashlib.sha256(url.encode()).hexdigest()[:32]
-    ext = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp",
-           "image/gif": ".gif", "image/avif": ".avif"}.get(content_type, ".jpg")
-    return _IMAGE_CACHE_DIR / (url_hash + ext)
+    return _IMAGE_CACHE_DIR / (url_hash + _IMAGE_TYPES[content_type])
 
 
 def _img_cache_path_any(url: str) -> "_Path | None":
@@ -506,16 +557,19 @@ def cleanup_image_cache(max_age_days: int = 7):
 
 def _precache_image_bg(url: str):
     """Fetch and save a single image to disk cache. Runs in background pool."""
-    if not url or not url.startswith("http"):
+    if not _image_host_allowed(url):
         return
     if _img_cache_path_any(url):
         return  # already on disk
+    from ..stream_proxy import is_safe_url
     try:
+        if not is_safe_url(url):
+            return
         resp = _img_fetch_with_retries(url)
         if not resp.ok:
             return
-        ct = (resp.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip()
-        if not ct.startswith("image/"):
+        ct = _raster_type(resp.headers.get("Content-Type"))
+        if not ct:
             return
         _write_cache_file(_img_cache_path(url, ct), resp.content)
     except Exception as exc:
@@ -632,7 +686,6 @@ def register_image_proxy_routes(app):
         each with its own copy of the host allowlist and the SSRF check. One
         proxy with one allowlist is the safer arrangement.
         """
-        from urllib.parse import urlparse
         from flask import Response, send_file, session
 
         # Session first: the browser case is the common one and costs a dict
@@ -657,12 +710,7 @@ def register_image_proxy_routes(app):
         if not raw_url:
             return ("", 400)
 
-        try:
-            parsed = urlparse(raw_url)
-        except Exception:
-            return ("Bad URL", 400)
-
-        if not _image_host_allowed(parsed.netloc):
+        if not _image_host_allowed(raw_url):
             return ("Forbidden host", 403)
 
         # --- Serve from disk cache if available ---
@@ -679,9 +727,7 @@ def register_image_proxy_routes(app):
             ext = cached.suffix.lower()
             mime = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
                     ".webp": "image/webp", ".gif": "image/gif", ".avif": "image/avif"}.get(ext, "image/jpeg")
-            r = send_file(cached, mimetype=mime)
-            r.headers["Cache-Control"] = "public, max-age=604800"  # 7 days browser cache
-            return r
+            return _harden_image_response(send_file(cached, mimetype=mime))
 
         # --- Fetch from source ---
         # Only now, on the miss path: the allowlist says which site may be
@@ -710,17 +756,15 @@ def register_image_proxy_routes(app):
                 mime = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
                         ".webp": "image/webp", ".gif": "image/gif",
                         ".avif": "image/avif"}.get(ext, "image/jpeg")
-                r = send_file(cached, mimetype=mime)
-                r.headers["Cache-Control"] = "public, max-age=604800"
-                return r
+                return _harden_image_response(send_file(cached, mimetype=mime))
             return ("", 502)
 
         try:
             try:
                 resp = _img_fetch_with_retries(raw_url)
                 resp.raise_for_status()
-                content_type = (resp.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip()
-                if not content_type.startswith("image/"):
+                content_type = _raster_type(resp.headers.get("Content-Type"))
+                if not content_type:
                     return ("Not an image", 400)
                 data = resp.content
             except Exception as e:
@@ -734,9 +778,7 @@ def register_image_proxy_routes(app):
             except OSError as e:
                 logger.debug(f"Image cache write failed: {e}")
 
-            r = Response(data, content_type=content_type)
-            r.headers["Cache-Control"] = "public, max-age=604800"
-            return r
+            return _harden_image_response(Response(data, content_type=content_type))
         finally:
             # Released only once the cache file is on disk, so a waiter really
             # finds it -- and in the failure case too, where the waiters fall

@@ -2034,7 +2034,7 @@
        ══════════════════════════════════════════════════════════════════ -->
   <div id="readerOverlay" data-reader-theme="dark" role="dialog" aria-modal="true"
        aria-label="{{ _('Reader') }}">
-    <div class="mfr" id="readerShell">
+    <div class="mfr" id="readerShell" tabindex="-1">
 
       <div class="mfr-head">
         <button type="button" class="mfr-btn mfr-btn--icon" id="readerClose" title="{{ _('Close') }}"
@@ -2043,15 +2043,18 @@
             <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
         </button>
         <h2 class="mfr-title" id="readerTitle"></h2>
+        <button type="button" class="mfr-btn mfr-btn--icon" id="readerSearchBtn" data-reader-text-only
+                title="{{ _('Search in the book') }}" aria-label="{{ _('Search in the book') }}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.2" y2="16.2"/></svg>
+        </button>
         <button type="button" class="mfr-btn mfr-btn--icon mfr-btn--mark" id="readerMarkBtn"
                 title="{{ _('Set bookmark') }}" aria-label="{{ _('Set bookmark') }}" aria-pressed="false">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
                stroke-linecap="round" stroke-linejoin="round">
             <path d="M19 21l-7-5-7 5V5a2 2 0 012-2h10a2 2 0 012 2z"/></svg>
         </button>
-        {# Not epub-only: the same panel lists the bookmarks, and a PDF has
-           those too. Its chapter section simply stays empty. #}
-        <button type="button" class="mfr-btn mfr-btn--icon" id="readerTocBtn"
+        <button type="button" class="mfr-btn mfr-btn--icon" id="readerTocBtn" aria-controls="readerToc" aria-expanded="false"
                 title="{{ _('Contents and bookmarks') }}" aria-label="{{ _('Contents and bookmarks') }}">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
             <line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/>
@@ -2071,9 +2074,9 @@
         <div class="mfr-page">
           <div id="readerEpub" hidden></div>
         </div>
-        <div id="readerPdf" hidden></div>
+        <div id="readerPdf" tabindex="-1" hidden></div>
         {# The comic stage. Filled entirely from reader.js -- one or two <img>
-           elements that are reused across page turns, never rebuilt. #}
+           elements that are reused across page turns, or the strip. #}
         <div id="readerComic" hidden data-fit="height"></div>
         <button type="button" class="mfr-tap mfr-tap--next" id="readerNext"
                 aria-label="{{ _('Next page') }}"></button>
@@ -2084,24 +2087,67 @@
           <svg viewBox="0 0 24 24"><path d="M4 2h16v22l-8-6-8 6z"/></svg>
         </div>
 
-        <div class="mfr-toc" id="readerToc" hidden>
-          <div class="mfr-toc-head">
-            <span>{{ _('Contents and bookmarks') }}</span>
-            <button type="button" class="mfr-btn mfr-btn--icon" id="readerTocClose" aria-label="{{ _('Close') }}">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-                <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-            </button>
-          </div>
-          <div class="mfr-toc-list" id="readerTocList">
-            <div class="mfr-toc-section" id="readerBookmarksHead" hidden>{{ _('Bookmarks') }}</div>
-            <div id="readerBookmarks"></div>
-            <div class="mfr-toc-section" id="readerChaptersHead" hidden>{{ _('Chapters') }}</div>
-            <div id="readerChapters"></div>
-          </div>
-        </div>
-
         <div class="mfr-status" id="readerStatus" hidden></div>
       </div>
+
+      <div class="mfr-toc" id="readerToc" role="region" aria-label="{{ _('Contents and bookmarks') }}" hidden>
+        <div class="mfr-toc-head">
+          <div class="mfr-tabs" id="readerTabs">
+            <button type="button" data-tab="toc" data-reader-epub-only>{{ _('Contents') }}</button>
+            <button type="button" data-tab="marks">{{ _('Bookmarks') }}</button>
+            <button type="button" data-tab="notes" data-reader-epub-only>{{ _('Highlights') }}</button>
+            <button type="button" data-tab="search" data-reader-text-only>{{ _('Search') }}</button>
+          </div>
+          <button type="button" class="mfr-btn mfr-btn--icon" id="readerTocClose" title="{{ _('Close') }}" aria-label="{{ _('Close') }}">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+        <div class="mfr-toc-list" data-pane="toc" id="readerChapters"></div>
+        <div class="mfr-toc-list" data-pane="marks" id="readerBookmarks" hidden></div>
+        <div class="mfr-toc-list" data-pane="notes" hidden>
+          <button type="button" class="mfr-btn" id="readerNotesCopy" hidden>{{ _('Copy all') }}</button>
+          <div id="readerNotes"></div>
+        </div>
+        <div class="mfr-toc-list" data-pane="search" hidden>
+          <div class="mfr-search">
+            <input type="search" id="readerSearchInput" maxlength="200" autocomplete="off" spellcheck="false"
+                   placeholder="{{ _('Word or phrase') }}" aria-label="{{ _('Search in the book') }}">
+            <p id="readerSearchStatus" role="status"></p>
+          </div>
+          <div id="readerSearchResults"></div>
+        </div>
+      </div>
+
+      {# One popup on the page for a selection, a highlight and a footnote.
+         Its words are filled in as text by reader_notes.js. #}
+      <div class="mfr-pop" id="readerPop" role="dialog" aria-label="{{ _('Selected passage') }}" tabindex="-1" hidden>
+        <p class="mfr-pop-text" id="readerPopText" hidden></p>
+        <div class="mfr-pop-bar" id="readerMarkBar">
+          <button type="button" class="mfr-hue mfr-hue--yellow" data-hue="yellow" title="{{ _('Yellow') }}" aria-label="{{ _('Yellow') }}"></button>
+          <button type="button" class="mfr-hue mfr-hue--green" data-hue="green" title="{{ _('Green') }}" aria-label="{{ _('Green') }}"></button>
+          <button type="button" class="mfr-hue mfr-hue--blue" data-hue="blue" title="{{ _('Blue') }}" aria-label="{{ _('Blue') }}"></button>
+          <button type="button" class="mfr-hue mfr-hue--pink" data-hue="pink" title="{{ _('Pink') }}" aria-label="{{ _('Pink') }}"></button>
+          <button type="button" class="mfr-btn" id="readerMarkNote">{{ _('Note') }}</button>
+          <button type="button" class="mfr-btn" id="readerMarkCopy">{{ _('Copy') }}</button>
+          <button type="button" class="mfr-btn" id="readerMarkDelete" hidden></button>
+        </div>
+        <div id="readerNoteForm" hidden>
+          <textarea id="readerNoteText" rows="3" maxlength="5000" aria-label="{{ _('Note') }}"></textarea>
+          <p class="mfr-pop-error" id="readerNoteError" role="alert" hidden></p>
+          <div class="mfr-pop-bar">
+            <button type="button" class="mfr-btn" id="readerNoteCancel">{{ _('Cancel') }}</button>
+            <button type="button" class="mfr-btn mfr-btn--main" id="readerNoteSave">{{ _('Save') }}</button>
+          </div>
+        </div>
+        <button type="button" class="mfr-btn" id="readerPopJump" hidden>{{ _('Go to this place') }}</button>
+      </div>
+
+      <button type="button" class="mfr-btn mfr-back" id="readerBack" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M9 14L4 9l5-5"/><path d="M4 9h10a6 6 0 010 12h-3"/></svg>
+        <span id="readerBackLabel"></span>
+      </button>
 
       <!-- Everything about how the page looks lives in one panel; the footer
            keeps only where-am-I and how-do-I-turn-the-page. -->
@@ -2112,8 +2158,17 @@
         <div class="mfr-sheet-row" data-reader-comic-only hidden>
           <span class="mfr-sheet-label">{{ _('Pages') }}</span>
           <div class="mfr-seg" id="readerComicPages">
-            <button type="button" data-comic-spread="single">{{ _('Single') }}</button>
-            <button type="button" data-comic-spread="double">{{ _('Double') }}</button>
+            <button type="button" data-comic-spread="single">{{ pgettext('reader pages', 'Single') }}</button>
+            <button type="button" data-comic-spread="double">{{ pgettext('reader pages', 'Double') }}</button>
+            <button type="button" data-comic-spread="strip" title="{{ _('All pages below each other') }}">{{ pgettext('reader pages', 'Strip') }}</button>
+          </div>
+        </div>
+        <div class="mfr-sheet-row" data-reader-comic-only id="readerComicDirRow" hidden>
+          <span class="mfr-sheet-label">{{ _('Direction') }}</span>
+          <div class="mfr-seg" id="readerComicDir">
+            <button type="button" data-comic-dir="auto" title="{{ _('As the chapter says') }}">{{ _('Auto') }}</button>
+            <button type="button" data-comic-dir="ltr" title="{{ _('Left to right') }}" aria-label="{{ _('Left to right') }}">&rarr;</button>
+            <button type="button" data-comic-dir="rtl" title="{{ _('Right to left') }}" aria-label="{{ _('Right to left') }}">&larr;</button>
           </div>
         </div>
         <div class="mfr-sheet-row" data-reader-comic-only id="readerComicCoverRow" hidden>
@@ -2131,7 +2186,7 @@
             <button type="button" data-comic-zoom="10" aria-label="{{ _('Zoom in') }}">+</button>
           </div>
         </div>
-        <div class="mfr-sheet-row" data-reader-comic-only hidden>
+        <div class="mfr-sheet-row" data-reader-comic-only id="readerComicFitRow" hidden>
           <span class="mfr-sheet-label">{{ _('Fit') }}</span>
           <div class="mfr-seg" id="readerComicFit">
             <button type="button" data-comic-fit="width">{{ _('Width') }}</button>
@@ -2139,7 +2194,7 @@
             <button type="button" data-comic-fit="native" title="{{ _('Original size') }}">{{ pgettext('reader fit', 'Original') }}</button>
           </div>
         </div>
-        <div class="mfr-sheet-row" data-reader-text-only>
+        <div class="mfr-sheet-row" data-reader-epub-only>
           <span class="mfr-sheet-label">{{ _('Typeface') }}</span>
           <div class="mfr-seg mfr-seg--font" id="readerFont">
             <button type="button" data-font="serif">{{ _('Serif') }}</button>
@@ -2147,7 +2202,7 @@
             <button type="button" data-font="original">{{ _('Original') }}</button>
           </div>
         </div>
-        <div class="mfr-sheet-row" data-reader-text-only>
+        <div class="mfr-sheet-row" data-reader-epub-only>
           <span class="mfr-sheet-label">{{ _('Text size') }}</span>
           <div class="mfr-seg" id="readerSize">
             <button type="button" data-size="-10" aria-label="{{ _('Smaller text') }}">A&minus;</button>
@@ -2155,7 +2210,7 @@
             <button type="button" data-size="10" aria-label="{{ _('Larger text') }}">A+</button>
           </div>
         </div>
-        <div class="mfr-sheet-row" data-reader-text-only>
+        <div class="mfr-sheet-row" data-reader-epub-only>
           <span class="mfr-sheet-label">{{ _('Line spacing') }}</span>
           <div class="mfr-seg" id="readerLead">
             <button type="button" data-lead="1.4">{{ _('Tight') }}</button>
@@ -2163,12 +2218,35 @@
             <button type="button" data-lead="1.95">{{ _('Loose') }}</button>
           </div>
         </div>
-        <div class="mfr-sheet-row" data-reader-text-only>
+        <div class="mfr-sheet-row" data-reader-epub-only>
           <span class="mfr-sheet-label">{{ _('Page width') }}</span>
           <div class="mfr-seg" id="readerWidth">
             <button type="button" data-width="34">{{ _('Narrow') }}</button>
             <button type="button" data-width="44">{{ _('Normal') }}</button>
             <button type="button" data-width="62">{{ _('Wide') }}</button>
+          </div>
+        </div>
+        {# On a wide screen these two are in the footer. #}
+        <div class="mfr-sheet-row mfr-narrow-only" data-reader-pdf-only hidden>
+          <span class="mfr-sheet-label">{{ _('Fit') }}</span>
+          <div class="mfr-seg">
+            <button type="button" data-pdf-fit="width">{{ _('Width') }}</button>
+            <button type="button" data-pdf-fit="page">{{ _('Page') }}</button>
+          </div>
+        </div>
+        <div class="mfr-sheet-row mfr-narrow-only" data-reader-pdf-only hidden>
+          <span class="mfr-sheet-label">{{ _('Zoom') }}</span>
+          <div class="mfr-seg">
+            <button type="button" data-pdf-zoom="-10" aria-label="{{ _('Zoom out') }}">&minus;</button>
+            <button type="button" data-pdf-zoom="reset">100%</button>
+            <button type="button" data-pdf-zoom="10" aria-label="{{ _('Zoom in') }}">+</button>
+          </div>
+        </div>
+        <div class="mfr-sheet-row" data-reader-pdf-only hidden>
+          <span class="mfr-sheet-label">{{ _('Dark pages') }}</span>
+          <div class="mfr-seg" id="readerPdfDark">
+            <button type="button" data-pdf-dark="0">{{ _('Off') }}</button>
+            <button type="button" data-pdf-dark="1">{{ _('On') }}</button>
           </div>
         </div>
         <div class="mfr-sheet-sep"></div>
@@ -2187,27 +2265,44 @@
             <button type="button" data-flow="scrolled">{{ _('Scroll') }}</button>
           </div>
         </div>
+        <div class="mfr-sheet-row" id="readerPagesRow" hidden>
+          <span class="mfr-sheet-label">{{ _('Pages') }}</span>
+          <div class="mfr-seg" id="readerPages">
+            <button type="button" data-pages="one">{{ pgettext('reader pages', 'One') }}</button>
+            <button type="button" data-pages="two">{{ pgettext('reader pages', 'Two') }}</button>
+          </div>
+        </div>
       </div>
 
       <div class="mfr-foot">
-        <div class="mfr-rail"><div class="mfr-rail-fill" id="readerProgressFill"></div></div>
-
-        <div class="mfr-foot-nav">
-          <button type="button" class="mfr-btn mfr-btn--icon" id="readerPrevBtn"
-                  aria-label="{{ _('Previous page') }}">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
-                 stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
-          </button>
-          <button type="button" class="mfr-btn mfr-btn--icon" id="readerNextBtn"
-                  aria-label="{{ _('Next page') }}">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
-                 stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg>
-          </button>
-        </div>
-
-        <div class="mfr-progress-wrap">
-          <span class="mfr-chapter" id="readerChapter"></span>
+        <output class="mfr-seek-label" id="readerSeekLabel" hidden></output>
+        <button type="button" class="mfr-btn mfr-btn--icon" id="readerPrevBtn"
+                aria-label="{{ _('Previous page') }}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+               stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
+        </button>
+        <button type="button" class="mfr-btn mfr-btn--icon" id="readerNextBtn"
+                aria-label="{{ _('Next page') }}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+               stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg>
+        </button>
+        <span class="mfr-chapter" id="readerChapter"></span>
+        <input type="range" class="mfr-seek" id="readerSeek" min="0" max="1000" step="1" value="0"
+               aria-label="{{ _('Position in the book') }}" disabled>
+        <span class="mfr-where">
+          <span id="readerTimeLeft"></span>
           <span class="mfr-progress-label" id="readerProgressLabel"></span>
+        </span>
+        <div class="mfr-foot-zoom" data-reader-pdf-only hidden>
+          <div class="mfr-seg">
+            <button type="button" data-pdf-fit="width" title="{{ _('Fit to width') }}">{{ _('Width') }}</button>
+            <button type="button" data-pdf-fit="page" title="{{ _('Show the whole page') }}">{{ _('Page') }}</button>
+          </div>
+          <div class="mfr-seg">
+            <button type="button" data-pdf-zoom="-10" aria-label="{{ _('Zoom out') }}">&minus;</button>
+            <button type="button" data-pdf-zoom="reset">100%</button>
+            <button type="button" data-pdf-zoom="10" aria-label="{{ _('Zoom in') }}">+</button>
+          </div>
         </div>
 
         <button type="button" class="mfr-btn mfr-btn--aa" id="readerSheetBtn"
@@ -2224,6 +2319,8 @@
      deliberate -- pdf.js v4 ships .mjs only, and pyproject.toml's package-data
      globs are extension-specific, so a .mjs would silently not be packaged.
      Loaded on first use, not here -- see window.MF_LIBS above the player. #}
+  <script src="{{ url_for('static', filename='reader_text.js') }}"></script>
+  <script src="{{ url_for('static', filename='reader_notes.js') }}"></script>
   <script src="{{ url_for('static', filename='reader.js') }}"></script>
 
 

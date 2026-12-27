@@ -59,9 +59,10 @@ async function updateDevInfoBadge() {
         '<span class="devinfo-release-version">' + escapeHtml(name) + '</span>' +
         (showTag ? '<span class="devinfo-release-tag">' + escapeHtml(post.release_tag) + '</span>' : '') +
         (post.release_published ? '<span class="devinfo-release-date">' + escapeHtml(post.release_published) + '</span>' : '') +
-        '<a class="devinfo-release-btn-sm" href="' + escapeHtml(SETTINGS_UPDATES_URL) + '">' +
-          t("Zu den Updates", "Go to updates") +
-        '</a>' +
+        (SETTINGS_UPDATES_URL
+          ? '<a class="devinfo-release-btn-sm" href="' + escapeHtml(SETTINGS_UPDATES_URL) + '">' +
+            t("Zu den Updates", "Go to updates") + '</a>'
+          : '') +
       '</div>'
     );
   }
@@ -91,7 +92,8 @@ async function updateDevInfoBadge() {
   // Deep link into Settings -> Updates. Read off the list container (set by
   // templates/devinfos.html) instead of hardcoded here, so url_for() stays the
   // single source of truth for the path even if the app is mounted elsewhere.
-  const SETTINGS_UPDATES_URL = list.getAttribute("data-settings-updates-url") || "/settings#updates";
+  // Empty for accounts that may not open the settings.
+  const SETTINGS_UPDATES_URL = list.getAttribute("data-settings-updates-url") || "";
 
   function markReadBtnHtml(post) {
     const isRead = !!post.is_read;

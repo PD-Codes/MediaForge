@@ -310,6 +310,8 @@ def install(requirements) -> dict:
         # nothing. It only ever affects THIS directory -- the core's own
         # site-packages is not a --target and is never written to.
         "--upgrade",
+        # Wheels only: building a source package runs its code right here.
+        "--only-binary=:all:",
         *requirements,
     ])
     logger.info("[ModuleDeps] Installing %s into %s with %s",

@@ -219,12 +219,11 @@
 </div>
 {% endif %}
 {# ── Dev Info banners ──────────────────────────────────────────────────
-   "warning", "important" and "release" posts all land here (app.py's index()
-   builds devinfo_banners from the three). "important" additionally raises the
-   modal further down; the banner is what remains on the page after the modal
-   has been confirmed, so the message stays visible instead of vanishing.
-   "release" shows the announced version and a shortcut into Settings ->
-   Updates; the full text and the changelog live on the Dev Infos page. #}
+   Unread "warning", "important" and "release" posts (app.py's index() builds
+   devinfo_banners from the three). "important" additionally raises the modal
+   further down. "release" shows the announced version and a shortcut into
+   Settings -> Updates; the full text and the changelog live on the Dev Infos
+   page. #}
 {% if devinfo_banners %}
 <div id="devinfoWarningBanners" class="devinfo-warning-banners">
   {% for w in devinfo_banners %}
@@ -287,9 +286,9 @@
   </div>
   {% endfor %}
 </div>
-{# Loaded here and not in the scripts block at the end of the page: a banner
-   that was already dismissed has to be gone before the first paint, otherwise
-   it flashes on every visit and makes the search bar jump. #}
+{# Loaded here and not in the scripts block at the end of the page: it removes
+   banners dismissed in this browser before the read state moved to the account,
+   and that has to happen before the first paint. #}
 <script src="{{ url_for('static', filename='devinfo_banner.js') }}"></script>
 {% endif %}
 
@@ -314,7 +313,7 @@
       </span>
       <h2 class="devinfo-important-heading" id="devinfoImportantHeading">{{ _('Important notice') }}</h2>
     </div>
-    <div class="devinfo-important-scroll">
+    <div class="devinfo-important-scroll" tabindex="0" role="region" aria-labelledby="devinfoImportantHeading">
       {% for w in devinfo_importants %}
       <div class="devinfo-important-post" data-devinfo-id="{{ w.id }}">
         <h3 class="devinfo-important-title">{{ w.title }}</h3>
@@ -617,6 +616,8 @@
       'type': _('Type'),
       'series': _('Series'),
       'movies': _('Movies'),
+      'manga': _('Manga'),
+      'books': _('Books'),
       'off': _('off'),
       'offline': _('offline'),
       'disabled_in_settings': _('Switched off in Settings'),
@@ -661,6 +662,9 @@
       'hp_titles': _('Titles'),
       'hp_series': _('Series'),
       'hp_movies': _('Movies'),
+      'hp_manga': _('Manga'),
+      'hp_comics': _('Comics'),
+      'hp_books': _('Books'),
       'hp_episodes': _('Episodes'),
       'hp_size': _('Size'),
       'hp_version': _('Version'),
@@ -775,6 +779,7 @@
       'dash_online': _('online'),
       'dash_empty_sources': _('No source is switched on.'),
       'continue_watching': _('Continue watching'),
+      'continue_reading': _('Continue reading'),
       'your_watchlist': _('Your watchlist'),
       'new_in_library': _('New in your library'),
       'dash_resume': _('Resume'),
@@ -1077,6 +1082,15 @@
     <div class="browse-section feed-section" data-feed-row="movies">
       <h2 class="browse-heading">{{ _('Movies') }}</h2>
       <div class="browse-grid" id="feedMoviesGrid"></div>
+    </div>
+    {# Hidden until home_feed.js knows that a source feeds them. #}
+    <div class="browse-section feed-section" data-feed-row="manga" style="display:none">
+      <h2 class="browse-heading">{{ _('Manga') }}</h2>
+      <div class="browse-grid" id="feedMangaGrid"></div>
+    </div>
+    <div class="browse-section feed-section" data-feed-row="books" style="display:none">
+      <h2 class="browse-heading">{{ _('Books') }}</h2>
+      <div class="browse-grid" id="feedBooksGrid"></div>
     </div>
     <div class="mf-empty" id="feedEmpty" style="display:none">
       {{ _('Nothing to show with these filters.') }}

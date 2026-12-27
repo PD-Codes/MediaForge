@@ -11,7 +11,9 @@ from ...config import check_redirect_available
 from ...config import probe_redirect
 from ...providers import resolve_provider
 from ...providers import movie_only_provider_for
+from ...home_feed import READING_FEED_TYPES
 from ...providers import series_url_for
+from ...reading_sources import ReadingSection, ReadingTitle, reading_source_for
 from ...search import hanime_search
 from ...search import megakino_search
 from ...search import filmo_search
@@ -23,6 +25,7 @@ from ...search import get_search_source
 from ...search import drop_unresolvable
 from ..source_policy import is_adult_source as _is_adult_source
 from ..source_policy import search_sources
+from ..age_gate import refuse_reading, refuse_source
 from ..db import clear_tmdb_cache
 from .browse import _browse_cache
 from .browse import _prefetch_cycle
@@ -895,7 +898,7 @@ def _movie_only_languages(obj):
     return ["German Dub"]
 
 
-def _movie_only_metadata(prov, url):
+def _movie_only_metadata(prov, url, obj=None):
     """Metadata for a movie-only provider's film page, TMDB-localized.
 
     One implementation for every site that has films but no series: the
@@ -909,9 +912,10 @@ def _movie_only_metadata(prov, url):
     Returns the ``(model, payload)`` pair: the instantiated model so callers
     that need more than the payload (the episode list needs the languages)
     do not pay for a second page fetch, and the payload in exactly the shape
-    /api/series answers with.
+    /api/series answers with. ``obj`` is that model when the caller already
+    built it.
     """
-    obj = prov.episode_cls(url=url)
+    obj = obj or prov.episode_cls(url=url)
 
     title = _movie_only_title(obj)
     description = getattr(obj, "description", "") or ""
@@ -977,6 +981,68 @@ def _movie_only_season(url):
         "episode_count": 1,
         "are_movies": True,
         "is_single_movie": True,
+    }
+
+
+def _reading_answer(url, build):
+    """The answer of a manga or book source, or None when *url* belongs to
+    another kind of site. *build(source)* returns the payload; a source that is
+    down answers 502 and a warning, not a crash report."""
+    source = reading_source_for(url)
+    if source is None:
+        return None
+    try:
+        return refuse_reading(ReadingTitle(url)) or jsonify(build(source))
+    except Exception as e:
+        logger.warning("[Reading] %s: %s", source.label, e)
+        return jsonify({"error": f"{source.label}: {e}"[:300]}), 502
+
+
+def _reading_title(url) -> dict:
+    """/api/series for a manga or a book. No TMDB: it only knows the anime or
+    the film of the same name."""
+    title = ReadingTitle(url)
+    return {
+        "title": title.title,
+        "poster_url": _poster_proxy(title.poster_url),
+        "description": title.description,
+        "genres": title.genres,
+        "release_year": title.release_year,
+        "authors": title.authors,
+        "url": title.url,
+        "reading": title.source.kind,
+        "online": title.source.pages is not None,
+        "provider": title.source.label,
+    }
+
+
+def _reading_sections(url) -> dict:
+    """/api/seasons: one entry per language, its chapters are loaded on demand."""
+    return {"seasons": [{
+        "url": section.url,
+        "season_number": section.season_number,
+        "episode_count": 0,
+        "are_movies": False,
+        "language": section.label,
+    } for section in ReadingTitle(url).seasons]}
+
+
+def _reading_chapters(url) -> dict:
+    """/api/episodes: the chapters of one language and which are on disk."""
+    from ..reading_library import find_files
+    section = ReadingSection(url)
+    found = find_files(section.series)
+    present = [chapter.find_in(found) for chapter in section.episodes]
+    return {
+        "episodes": [{
+            "url": chapter.url,
+            "episode_number": chapter.episode_number,
+            "title_de": chapter.title_de,
+            "title_en": chapter.title_en,
+            "downloaded": hit is not None,
+            "languages": [section.label],
+        } for chapter, hit in zip(section.episodes, present)],
+        "locations": _build_locations([hit for hit in present if hit]),
     }
 
 
@@ -1088,7 +1154,7 @@ def register_search_routes(app):
                 # only answer "Unsupported URL". See search.drop_unresolvable.
                 results = drop_unresolvable(_extra_source["search_fn"](keyword), site)
             except Exception as exc:
-                logger.error("[Search] Third-party source '%s' failed: %s", site, exc, exc_info=True)
+                logger.warning("[Search] Third-party source '%s' failed: %s", site, exc, exc_info=True)
                 results = []
         elif site in ("aniworld", "sto"):
             results = _get_site_results(keyword, site)
@@ -1144,7 +1210,12 @@ def register_search_routes(app):
         from ..age_gate import ceiling as _age_ceiling
         if _age_ceiling() is not None:
             from .image_proxy import _proxy_result_list
-            results = filter_items(_proxy_result_list(results))
+            if set((_extra_source or {}).get("media_types") or ()) & set(READING_FEED_TYPES):
+                # TMDB would answer for the anime of the same name: only the
+                # source's own rating counts, and without one a manga stays out.
+                results = filter_items(results, require_rating=True)
+            else:
+                results = filter_items(_proxy_result_list(results))
 
         return jsonify({"results": results})
     @app.route("/api/tmdb/genres")
@@ -1528,23 +1599,28 @@ def register_search_routes(app):
 
         params, _page = _sanitise_discover_params(request.args)
 
-        # Age limit, applied as a TMDB QUERY rather than by filtering the
-        # answer. Discover pages 20 results at a time, so dropping rows after
-        # the fact would hand back short, ragged pages and eventually an
-        # "empty" page 3 that is really a filtered one. certification.lte
-        # makes TMDB do the paging on the already-limited set.
+        # Age limit. For movies it is a TMDB QUERY (certification.lte), so TMDB
+        # pages the already-limited set. /discover/tv ignores those parameters:
+        # there the answer is filtered in _reply(), at the price of short pages.
         #
         # include_adult is forced off in the same breath: it is not part of the
         # allow-list, so a client cannot set it either way, but a limited
         # session must not depend on that staying true.
-        from ..age_gate import ceiling as _age_ceiling
+        from ..age_gate import ceiling as _age_ceiling, filter_tmdb_cards
         limit = _age_ceiling()
         if limit is not None:
             params["include_adult"] = "false"
-            params["certification_country"] = get_setting("cineinfo_country", "DE") or "DE"
-            params["certification.lte"] = str(limit)
-            # The cache key is built from `params` below, so a limited and an
-            # unlimited session can never be served each other's page.
+            if media_type == "movie":
+                params["certification_country"] = get_setting("cineinfo_country", "DE") or "DE"
+                params["certification.lte"] = str(limit)
+                # The cache key is built from `params` below, so a limited and an
+                # unlimited session can never be served each other's page.
+
+        def _reply(data):
+            # After the cache, never before: _ref_cache is shared by all accounts.
+            if limit is not None and media_type == "tv":
+                data = dict(data, results=filter_tmdb_cards(data.get("results") or [], limit))
+            return jsonify(data)
 
         # TMDB uses different date keys for series and movies — accept either
         # spelling from the client and normalise to the one this type needs.
@@ -1557,7 +1633,7 @@ def register_search_routes(app):
         cache_key = "discover:" + media_type + ":" + json.dumps(params, sort_keys=True)
         cached = _ref_cache_get(cache_key)
         if cached is not None:
-            return jsonify(cached)
+            return _reply(cached)
 
         import urllib.parse
         qs = urllib.parse.urlencode({**params, "api_key": api_key})
@@ -1569,7 +1645,7 @@ def register_search_routes(app):
             resp.raise_for_status()
             data = resp.json()
             _ref_cache_put(cache_key, data, _TMDB_DISCOVER_TTL)
-            return jsonify(data)
+            return _reply(data)
         except Exception as e:
             return _tmdb_error_response(e, "discover")
     @app.route("/api/tmdb/details")
@@ -1622,25 +1698,20 @@ def register_search_routes(app):
         if not url:
             return jsonify({"error": "url is required"}), 400
 
-        # Movie-only sources (FilmPalast, Filmo, and every third-party
-        # provider registered with only episode_pattern/episode_cls): the film
-        # page IS the metadata source, there is no series class to call. One
-        # generic branch instead of one hardcoded branch per site -- see
-        # _movie_only_metadata() and issue #29.
-        _movie_prov = movie_only_provider_for(url)
-        if _movie_prov is not None:
-            try:
-                _obj, payload = _movie_only_metadata(_movie_prov, url)
-                return jsonify(payload)
-            except Exception as e:
-                logger.error("Movie metadata fetch failed for %s: %s",
-                             _movie_prov.name, e, exc_info=True)
-                return jsonify({"error": str(e)}), 500
+        refused = refuse_source(url)
+        if refused:
+            return refused
 
-        # MegaKino (movie or series) — the /watch URL is shared; the JSON API's
-        # "tv" field decides the type.
+        reading = _reading_answer(url, lambda _source: _reading_title(url))
+        if reading is not None:
+            return reading
+
+        # MegaKino (movie or series): both share one URL form, so the page itself
+        # decides the type. Has to run before the movie-only check, which owns
+        # that URL form. An episode URL is answered with its season's page.
         if _is_megakino_url(url):
             from ...models.megakino_to.scraper import MegakinoUnavailable
+            url = url.split("?")[0]
             try:
                 _mk_data = _megakino_watch(url)
                 from ..db import get_setting
@@ -1674,35 +1745,13 @@ def register_search_routes(app):
                         "genres": genres,
                         "release_year": series.release_year or "",
                         "imdb_id": imdb_id,
+                        "url": url,
                     })
 
                 from ...models.megakino_to.movie import MegakinoMovie
-                mv = MegakinoMovie(url=url, _data=_mk_data)
-                title = mv.title_de or ""
-                description = mv.description or ""
-                genres = mv.genres or []
-                poster = mv.image_url
-                imdb_id = mv.imdb or None
-                if api_key:
-                    try:
-                        tmdb_data = _tmdb_lookup_cached(title, imdb_id, api_key, _country, _ui_lang)
-                        if tmdb_data.get("found"):
-                            if tmdb_data.get("title_confident"):
-                                title = tmdb_data.get("title") or title
-                            description = tmdb_data.get("overview") or description
-                            if tmdb_data.get("genres"):
-                                genres = tmdb_data.get("genres")
-                    except Exception as _tmdb_exc:
-                        logger.debug("[api_series] TMDB localization failed for MegaKino movie: %s", _tmdb_exc)
-                return jsonify({
-                    "title": title,
-                    "poster_url": _poster_proxy(poster),
-                    "description": description,
-                    "genres": genres,
-                    "release_year": str(mv.release_year) if mv.release_year else "",
-                    "is_movie": True,
-                    "available_providers": mv.available_providers,
-                })
+                _obj, payload = _movie_only_metadata(
+                    resolve_provider(url), url, obj=MegakinoMovie(url=url, _data=_mk_data))
+                return jsonify(payload)
             except MegakinoUnavailable as e:
                 # Upstream had a bad day (unreachable, challenge page, truncated
                 # body) -- 502 and a WARNING, never 500/ERROR: an ERROR here is
@@ -1713,6 +1762,22 @@ def register_search_routes(app):
             except Exception as e:
                 logger.error(f"MegaKino series/movie fetch failed: {e}", exc_info=True)
                 return jsonify({"error": str(e)}), 500
+
+        # Movie-only sources (FilmPalast, Filmo, and every third-party
+        # provider registered with only episode_pattern/episode_cls): the film
+        # page IS the metadata source, there is no series class to call. One
+        # generic branch instead of one hardcoded branch per site -- see
+        # _movie_only_metadata() and issue #29.
+        _movie_prov = movie_only_provider_for(url)
+        if _movie_prov is not None:
+            try:
+                _obj, payload = _movie_only_metadata(_movie_prov, url)
+                return jsonify(payload)
+            except Exception as e:
+                logger.error("Movie metadata fetch failed for %s: %s",
+                             _movie_prov.name, e, exc_info=True)
+                return jsonify({"error": str(e)}), 500
+
         try:
             # A card may link to an EPISODE (9anime's "Recently Updated" row is
             # the only markup that site offers), and series_cls would reject
@@ -1794,20 +1859,23 @@ def register_search_routes(app):
         if not url:
             return jsonify({"error": "url is required"}), 400
 
-        # Movie-only sources: a single fake "season 1 / episode 1 = the movie
-        # itself". No page fetch needed -- the answer only depends on the
-        # provider kind, not on the film. Covers FilmPalast, Filmo and every
-        # third-party movie-only provider (issue #29).
-        if movie_only_provider_for(url) is not None:
-            return jsonify({"seasons": [_movie_only_season(url)]})
+        refused = refuse_source(url)
+        if refused:
+            return refused
 
-        # MegaKino: movie -> single fake season; series -> the one season post
+        reading = _reading_answer(url, lambda _source: _reading_sections(url))
+        if reading is not None:
+            return reading
+
+        # MegaKino: movie -> single fake season; series -> the one season post.
+        # Before the movie-only check, see api_series().
         if _is_megakino_url(url):
             from ...models.megakino_to.scraper import MegakinoUnavailable
+            url = url.split("?")[0]
             try:
                 _mk_data = _megakino_watch(url)
                 if not _megakino_is_series(_mk_data):
-                    # Same synthetic shape as the movie-only providers above --
+                    # Same synthetic shape as the movie-only providers below --
                     # MegaKino only cannot use that branch because it has a
                     # series class too and shares one URL pattern for both.
                     return jsonify({"seasons": [_movie_only_season(url)]})
@@ -1828,6 +1896,13 @@ def register_search_routes(app):
             except Exception as e:
                 logger.error(f"MegaKino seasons fetch failed: {e}", exc_info=True)
                 return jsonify({"error": str(e)}), 500
+
+        # Movie-only sources: a single fake "season 1 / episode 1 = the movie
+        # itself". No page fetch needed -- the answer only depends on the
+        # provider kind, not on the film. Covers FilmPalast, Filmo and every
+        # third-party movie-only provider (issue #29).
+        if movie_only_provider_for(url) is not None:
+            return jsonify({"seasons": [_movie_only_season(url)]})
 
         try:
             # Same episode-URL normalization as api_series() -- both are called
@@ -1867,35 +1942,19 @@ def register_search_routes(app):
         if not url:
             return jsonify({"error": "url is required"}), 400
 
-        # Movie-only sources: the film itself as a single episode entry.
-        # "languages" comes from the model when it knows more than one
-        # (Filmo does, FilmPalast does not) -- see _movie_only_languages().
-        # Movie entries report "downloaded" as False regardless, same as the
-        # MegaKino movie block below, which does not call .is_downloaded
-        # either. Generic since issue #29: any third-party movie-only
-        # provider lands here instead of crashing on season_cls further down.
-        _movie_prov = movie_only_provider_for(url)
-        if _movie_prov is not None:
-            try:
-                obj = _movie_prov.episode_cls(url=url)
-                title = _movie_only_title(obj)
-                return jsonify({"episodes": [{
-                    "url": url,
-                    "episode_number": 1,
-                    "season_number": 1,
-                    "title_de": title,
-                    "title_en": title,
-                    "downloaded": False,
-                    "languages": _movie_only_languages(obj),
-                }]})
-            except Exception as e:
-                logger.error("Movie episode fetch failed for %s: %s",
-                             _movie_prov.name, e, exc_info=True)
-                return jsonify({"error": str(e)}), 500
+        refused = refuse_source(url)
+        if refused:
+            return refused
 
-        # MegaKino: movie -> single episode; series -> all episodes of the season
+        reading = _reading_answer(url, lambda _source: _reading_chapters(url))
+        if reading is not None:
+            return reading
+
+        # MegaKino: movie -> single episode; series -> all episodes of the season.
+        # Before the movie-only check, see api_series().
         if _is_megakino_url(url):
             from ...models.megakino_to.scraper import MegakinoUnavailable
+            url = url.split("?")[0]
             try:
                 from pathlib import Path as _P
                 _mk_data = _megakino_watch(url)
@@ -1962,6 +2021,32 @@ def register_search_routes(app):
                 return jsonify({"error": "MegaKino is currently unavailable"}), 502
             except Exception as e:
                 logger.error(f"MegaKino episodes fetch failed: {e}", exc_info=True)
+                return jsonify({"error": str(e)}), 500
+
+        # Movie-only sources: the film itself as a single episode entry.
+        # "languages" comes from the model when it knows more than one
+        # (Filmo does, FilmPalast does not) -- see _movie_only_languages().
+        # Movie entries report "downloaded" as False regardless, same as the
+        # MegaKino movie block above, which does not call .is_downloaded
+        # either. Generic since issue #29: any third-party movie-only
+        # provider lands here instead of crashing on season_cls further down.
+        _movie_prov = movie_only_provider_for(url)
+        if _movie_prov is not None:
+            try:
+                obj = _movie_prov.episode_cls(url=url)
+                title = _movie_only_title(obj)
+                return jsonify({"episodes": [{
+                    "url": url,
+                    "episode_number": 1,
+                    "season_number": 1,
+                    "title_de": title,
+                    "title_en": title,
+                    "downloaded": False,
+                    "languages": _movie_only_languages(obj),
+                }]})
+            except Exception as e:
+                logger.error("Movie episode fetch failed for %s: %s",
+                             _movie_prov.name, e, exc_info=True)
                 return jsonify({"error": str(e)}), 500
 
         # hanime: list the franchise's episodes (single "Japanese Dub" language)
@@ -2277,6 +2362,17 @@ def register_search_routes(app):
         if not url:
             return jsonify({"error": "url is required"}), 400
 
+        refused = refuse_source(url)
+        if refused:
+            return refused
+
+        # A reading source is its own and only hoster.
+        reading = _reading_answer(url, lambda source: {"providers": {
+            label: [source.label]
+            for label in (s.label for s in ReadingTitle(url).seasons)}})
+        if reading is not None:
+            return reading
+
         # hanime: no third-party hoster and one stream -> a single pseudo provider.
         if _is_hanime_url(url):
             return jsonify({"providers": {"Japanese Dub": ["hanime"]}})
@@ -2354,7 +2450,6 @@ def register_search_routes(app):
         if _is_megakino_url(url):
             from ...models.megakino_to.scraper import MegakinoUnavailable
             try:
-                from ...models.megakino_to.movie import MegakinoMovie
                 prov = resolve_provider(url)
                 ep = prov.episode_cls(url=url)
                 pd = ep.provider_data  # {"German Dub": {hoster: embed_url}}
@@ -2471,6 +2566,9 @@ def register_search_routes(app):
         if not episode_url:
             return jsonify({"available": False, "reason": "missing_url",
                             "error": "episode_url fehlt"}), 400
+        refused = refuse_source(episode_url)
+        if refused:
+            return refused
 
         cached = _veev_cached(episode_url)
         if cached is not None:

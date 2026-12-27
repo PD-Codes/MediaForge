@@ -320,6 +320,7 @@ against the same condition that decides whether your sidebar link shows
 | `providers.register_provider` | provider picker, `resolve_provider()` |
 | `uptime_monitor.register_monitor_site` | UpTime dashboard, probe rounds, DNS test |
 | `search.register_search_source` | search fan-out, `get_search_source()` |
+| `reading_sources.register_reading_source` | everything in the three rows about providers, search and the home feed |
 | `subtitle_sources.register_subtitle_source` | subtitle lookups |
 | `home_feed.register_home_feed_source` | home feed |
 | `home_panels.register_home_panel` | cockpit panels |
@@ -757,7 +758,8 @@ MODULE_REQUIREMENTS = ("discord.py>=2.3",)
 If it isn't installed, MediaForge doesn't silently skip your module any more:
 the Modulmanager shows it as **"needs a dependency"** with an **Install** button.
 That button installs the package into `~/.mediaforge/module_deps/` and registers
-your module live — no restart.
+your module live — no restart. Only packages with a prebuilt wheel are
+installed: building one from source would run its code on the server.
 
 What you must **not** do (and what the core now makes unnecessary):
 
@@ -765,6 +767,8 @@ What you must **not** do (and what the core now makes unnecessary):
   module folder>`: that folder is what your signature is computed over, and the
   store deletes it on every upgrade. You'd break your own signature and lose the
   packages on each update.
+- **Don't ship `_vendor/`, `_data/`, databases or `__pycache__`.** The store does
+  not install what the signature does not cover.
 - **Don't put anything at the front of `sys.path`.** The core appends its
   dependency directory, so MediaForge's own aiohttp/niquests/packaging always
   win an import. A module that prepends its own copies shadows them
@@ -1709,7 +1713,9 @@ Two things to know before you build on this:
 
 `web/static/reader.js` + `reader.css` are the in-browser book reader, and like
 the player they are loaded globally by `base.html` with their markup already in
-the page — so a module can open a book without shipping a reader.
+the page — so a module can open a book without shipping a reader. Text search
+lives in `reader_text.js`, highlights and notes in `reader_notes.js`; both belong
+to the reader and are no interface of their own.
 
 ```js
 MFReader.open({
@@ -1748,8 +1754,16 @@ take a second or two.
 | `GET`/`POST` `/api/reading/get`,`/save`,`/bulk`,`/reset` | reading position, keyed by book |
 | `GET /api/reading/bookmarks?book=` | the bookmarks of one book |
 | `POST /api/reading/bookmark` / `/bookmark/delete` | set and drop one, by `{book, location}` |
+| `GET /api/reading/highlights?book=` | the highlights and notes of one book |
+| `POST /api/reading/highlight` | create with `{book, location, text, color, note, chapter, percent}`, change with `{id, color?, note?}`; answers `{ok, id}` |
+| `POST /api/reading/highlight/delete` | drop one, by `{id}` |
 
-Two things to know before you build on this:
+Three things to know before you build on this:
+
+- **Highlights are private and refused rather than trimmed.** They only ever come
+  from the account of the request. `location` is an EPUB CFI range, `color` one of
+  `yellow`, `green`, `blue`, `pink`, a note has up to 5000 characters and a book up
+  to 500 highlights (409 `too_many` beyond that).
 
 - **A location is engine-specific.** An EPUB position is a CFI, a PDF position
   is a page number, and a CFI from one file is meaningless in another rendering
@@ -2207,7 +2221,7 @@ def register(app):
     register_home_feed_source(
         "my_source", "my_source", "My Source",
         {"new": _browse_new, "popular": _browse_popular},
-        media_type="series",          # or "movies" / "adult"
+        media_type="series",          # or "movies" / "adult" / "manga" / "books"
         color="#7c5cff",              # optional chip colour
     )
 
@@ -2309,7 +2323,8 @@ def register(app):
   installed on purpose. Exceptions inside `search_fn` are caught by the route
   and logged, same as everything else in this document.
 
-  `media_types` is a list of any of `"movies"`, `"series"` and `"adult"`, and
+  `media_types` is a list of any of `"movies"`, `"series"`, `"adult"`,
+  `"manga"` and `"books"` (for the last two see "Manga and book sources"), and
   says what your site actually publishes:
 
   ```python
@@ -2394,6 +2409,8 @@ def register(app):
   that is not a plain hex literal is dropped — the row of clickable chips this
   used to be is gone at every width, since nine sources made it a twelve-pill
   ribbon that wrapped onto a second line). `media_type="movies"` also feeds the Movies row,
+  `"manga"` and `"books"` get a row of their own that only exists while a source
+  fills it,
   `"adult"` is only ever fetched when the user turned the 18+ chip on.
   `source_id` must not collide with a built-in one or another registration.
   Your source is enabled unless `source_enabled_<source_id>` is `"0"`, so an
@@ -2503,6 +2520,65 @@ that registers a whole demo streaming site (`example-source.invalid`, one
 series, three episodes, no network calls anywhere) using all five
 registrations above together.
 
+## Manga and book sources (`register_reading_source`)
+
+A site with chapters or books instead of episodes needs **one** call. The module
+describes the site, MediaForge does the rest: search, the rows on the home page,
+the title window with its chapter list, the queue, Auto-Sync, the files in the
+library and reading online.
+
+```python
+from mediaforge.reading_sources import register_reading_source
+
+register_reading_source(
+    "my_manga", "my_manga", "My Manga",     # item_id, source_id, label
+    kind="manga",                           # or "book"
+    url_pattern=r"https://mymanga\.example/title/[\w-]+",
+    search=lambda keyword: [{"title": ..., "url": ..., "poster_url": ..., "genre": ...}],
+    details=lambda url: {
+        "title": ...,                       # the only required one
+        "poster_url": ..., "description": ..., "genres": [...], "year": 2021,
+        "authors": [...], "artists": [...],
+        "languages": ["en", "de"],          # default ["en"]
+        "rtl": True,                        # right to left; False, or leave it out if unknown
+        "strip": False,                     # one long vertical strip (webtoons)
+    },
+    chapters=lambda url, language: [{"id": 903, "number": "7.5", "title": ..., "volume": 2}],
+    pages=lambda chapter: ["https://cdn.mymanga.example/903/1.webp", ...],
+    feed={"new": browse_new, "popular": browse_popular},   # optional, same cards as search
+    headers={"Referer": "https://mymanga.example/"},       # sent with every image request
+    color="#e11d48",
+)
+```
+
+- **Search and `feed` return cards**, the same shape every other source returns.
+  If the site has age ratings, put `"fsk"` into the cards and into `details`: an
+  account with an age limit only ever sees and opens rated titles.
+- **`chapters` may answer in any order.** MediaForge sorts by `number` (`7`,
+  `"7.5"`, `"5a"`, `"12-13"`); an entry without one (an extra, a one-shot) comes
+  last and is known by its title. `chapter` in `pages(chapter)` is your own dict
+  again, plus `title_url` and `language`.
+- **`pages` or `file`, never both.** `pages` returns image addresses in reading
+  order: they become `<Series>/<Series> - Chapter 007.5.cbz` with a
+  `ComicInfo.xml`, and can be read online without a download. `file` is for a
+  site with finished files and returns `{"url": ..., "ext": "epub"}` (or `pdf`,
+  `mobi`, `azw3`). Leave `chapters` out if a title is one single book.
+- **The functions may be slow and may raise.** They run on worker and request
+  threads and their answers are kept for five minutes. What you raise is what
+  the user reads, so raise a sentence.
+- **Addresses must be public.** Pages and files are fetched by the server, and an
+  address in the local network is refused.
+- **Posters still need `register_image_hosts()`**, pages do not.
+- **Downloads go to a location that holds this kind** (Settings, "Custom Paths"). If
+  there is none yet, the first download creates `Manga` or `eBooks` in the
+  download folder. A series that is already on disk goes on in its own folder, and
+  its chapters are recognized by their number, whichever tool named the files.
+
+There is nothing to clean up: `unregister_module()` removes a reading source like
+every other registration. A module that also wants to run on an older MediaForge
+has to catch the `ImportError` itself; the function came after registry API
+version 1 was fixed, and additions do not raise that number.
+
 ## Image hosts (`register_image_hosts`)
 
 Every `poster_url` your module hands back — from `register_home_feed_source`,
@@ -2553,6 +2629,8 @@ def register(app):
   host's DNS and rejects anything pointing at an internal/loopback address)
   still runs on every fetch regardless of who added the host, exactly like a
   built-in host.
+- Only JPEG, PNG, WebP, GIF and AVIF are delivered. An SVG could run script on
+  MediaForge's own origin, so such a poster shows the placeholder.
 - **Uninstall is automatic**, same `item_id`-based cleanup as everywhere
   else: `unregister_module()` calls `unregister_image_hosts()` for you.
 

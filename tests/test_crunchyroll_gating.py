@@ -66,7 +66,11 @@ def test_failed_login_pauses_retries_until_settings_change(svc, monkeypatch):
 def test_backoff_grows_and_is_capped(svc, monkeypatch):
     now = [1000.0]
     monkeypatch.setattr(crs.time, "time", lambda: now[0])
+    for _ in range(6):      # lookups that ran in parallel: one block, not six
+        crs._note_failure("cloudflare")
+    assert crs._fail_until - now[0] == crs._FAIL_BACKOFF["cloudflare"]
     for _ in range(30):
+        now[0] = crs._fail_until
         crs._note_failure("cloudflare")
     assert crs._fail_until - now[0] == crs._FAIL_BACKOFF_MAX
 

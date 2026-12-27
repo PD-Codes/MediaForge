@@ -11,9 +11,14 @@ Extracted from create_app as a plain route-registration function
 
 from ...models.aniworld_to.episode import AniworldVerificationRequired
 from ...providers import resolve_provider
+from ..age_gate import refuse_source
 from ..db import get_setting
+from flask import after_this_request
+from flask import current_app
 from flask import jsonify
 from flask import request
+from flask import session as flask_session
+import hmac
 import os
 import re
 import threading
@@ -31,6 +36,38 @@ def _stream_cors_origin():
     req_origin = request.headers.get("Origin", "")
     app_origin = request.host_url.rstrip("/")
     return req_origin if req_origin == app_origin else app_origin
+
+
+def _shown_error(text):
+    """An ffmpeg message as the caller may see it: it can contain server paths,
+    which SyncPlay guests (no login) must not get."""
+    return text if not text or flask_session.get("user_id") is not None else "ffmpeg"
+
+
+def _proxy_signature(token: str, url: str) -> str:
+    key = current_app.secret_key
+    if isinstance(key, str):
+        key = key.encode()
+    return hmac.new(key, f"hls-proxy:{token}:{url}".encode(), "sha256").hexdigest()[:32]
+
+
+def _proxy_link(token: str, url: str) -> str:
+    """Signed proxy link for *url*; api_proxy_resource() fetches nothing else."""
+    from ..stream_proxy import b64e
+    return f"/api/proxy/{token}/r/{_proxy_signature(token, url)}/{b64e(url)}"
+
+
+# Media types the HLS proxy passes on. The body comes from a foreign server but
+# is delivered from our origin, so a type a browser would run must not get out.
+# Matched as a whole: in "video/mp4, text/html" a browser takes the last one.
+_PROXY_MEDIA_TYPE_RE = re.compile(
+    r"(?:video|audio)/[a-z0-9.+-]+|text/vtt"
+    r"|application/(?:octet-stream|mp4|vnd\.apple\.mpegurl|x-mpegurl)")
+
+
+def _proxy_media_type(content_type: str) -> str:
+    media_type = content_type.split(";")[0].strip().lower()
+    return media_type if _PROXY_MEDIA_TYPE_RE.fullmatch(media_type) else "application/octet-stream"
 
 
 
@@ -151,22 +188,15 @@ def _age_permits_path(resolved_path: str) -> bool:
     a cartoon and a hard refusal are both wrong, and only one of them makes
     people switch the protection off.
     """
-    from ..age_gate import ceiling, permits
+    from ..age_gate import ceiling, known_ratings, permits
     limit = ceiling()
     if limit is None:
         return True
     try:
-        from ..db import get_download_history_meta_for_path, get_tmdb_cache
-        from ..db import get_setting as _get_setting
-        from flask import session as _session
+        from ..db import get_download_history_meta_for_path
         meta = get_download_history_meta_for_path(resolved_path) or {}
         title = str(meta.get("title") or "").strip()
-        if not title:
-            return True
-        key = "%s|||%s|||%s" % (title,
-                                _get_setting("cineinfo_country", "DE") or "DE",
-                                _session.get("ui_language", "de"))
-        return permits(get_tmdb_cache(key) or {}, limit)
+        return permits(known_ratings([title]).get(title) or {}, limit)
     except Exception:
         logger.debug("[AgeGate] playback rating lookup failed", exc_info=True)
         return True
@@ -307,6 +337,9 @@ def register_stream_routes(app):
 
         if not episode_url:
             return jsonify({"error": "episode_url fehlt"}), 400
+        refused = refuse_source(episode_url)
+        if refused:
+            return refused
 
         # ── Resolve the direct stream URL via the model/extractor layer ──
         try:
@@ -402,7 +435,7 @@ def register_stream_routes(app):
         playlist URL the browser can hand straight to hls.js. This avoids the
         transcoder entirely and is the smooth, low-CPU path for HLS sources.
         """
-        from ..stream_proxy import create_proxy_session, b64e, is_safe_url
+        from ..stream_proxy import create_proxy_session, is_safe_url
 
         data        = request.get_json(force=True, silent=True) or {}
         episode_url = (data.get("episode_url") or "").strip()
@@ -410,6 +443,9 @@ def register_stream_routes(app):
         language    = (data.get("language") or "German Dub").strip()
         if not episode_url:
             return jsonify({"error": "episode_url fehlt"}), 400
+        refused = refuse_source(episode_url)
+        if refused:
+            return refused
 
         try:
             prov = resolve_provider(episode_url)
@@ -456,23 +492,33 @@ def register_stream_routes(app):
         if not headers:
             headers = {"User-Agent": os.environ.get("MEDIAFORGE_USER_AGENT", "Mozilla/5.0")}
 
-        token = create_proxy_session(headers)
-        playlist_url = f"/api/proxy/{token}/r/{b64e(stream_url)}"
+        token = create_proxy_session(headers, flask_session.get("user_id"))
+        playlist_url = _proxy_link(token, stream_url)
         return jsonify({"token": token, "playlist_url": playlist_url, "hls": is_hls, "source": True})
-    @app.route("/api/proxy/<token>/r/<path:b64>")
-    def api_proxy_resource(token, b64):
+    @app.route("/api/proxy/<token>/r/<sig>/<b64>")
+    def api_proxy_resource(token, sig, b64):
         """Fetch + (for playlists) rewrite a provider resource through the proxy."""
         from flask import Response as _Response
         from ..stream_proxy import (MAX_PLAYLIST_BYTES, STREAM_CHUNK, b64d,
                                     get_proxy_session, is_playlist, is_safe_url,
                                     iter_body, open_upstream, rewrite_playlist)
-        sess = get_proxy_session(token)
+
+        @after_this_request
+        def _no_active_content(resp):
+            resp.headers["Content-Security-Policy"] = "sandbox"
+            resp.headers["X-Content-Type-Options"] = "nosniff"
+            return resp
+
+        sess = get_proxy_session(token, flask_session.get("user_id"))
         if not sess:
             return "Session not found", 404
         try:
             url = b64d(b64)
         except Exception:
             return "Bad resource", 400
+        # Without this any account could fetch any public URL through us.
+        if not hmac.compare_digest(sig.encode(), _proxy_signature(token, url).encode()):
+            return "Forbidden", 403
         if not is_safe_url(url):
             return "Forbidden", 403
         try:
@@ -498,8 +544,7 @@ def register_stream_routes(app):
             if len(data) > MAX_PLAYLIST_BYTES:
                 return jsonify({"error": "Playlist zu groß"}), 502
             text = data.decode("utf-8", "replace")
-            proxy_base = f"/api/proxy/{token}/r/"
-            body = rewrite_playlist(text, final_url, proxy_base)
+            body = rewrite_playlist(text, final_url, lambda u: _proxy_link(token, u))
             resp = _Response(body, mimetype="application/vnd.apple.mpegurl")
         else:
             # Segments and keys are passed through as they arrive instead of
@@ -508,11 +553,11 @@ def register_stream_routes(app):
             # stays at one chunk.
             resp = _Response(iter_body(upstream, first), status=code,
                              direct_passthrough=True)
-            for h in ("Content-Type", "Content-Range", "Accept-Ranges", "Content-Length"):
+            for h in ("Content-Range", "Accept-Ranges", "Content-Length"):
                 if h in up_headers:
                     resp.headers[h] = up_headers[h]
-            if "Content-Type" not in up_headers:
-                resp.headers["Content-Type"] = "video/mp2t"
+            resp.headers["Content-Type"] = _proxy_media_type(
+                up_headers.get("Content-Type", "video/mp2t"))
         resp.headers["Access-Control-Allow-Origin"] = _stream_cors_origin()
         resp.headers["Vary"] = "Origin"
         resp.headers["Cache-Control"] = "no-cache"
@@ -524,7 +569,7 @@ def register_stream_routes(app):
         data = request.get_json(silent=True) or {}
         tok = (data.get("token") or "").strip()
         if tok:
-            close_proxy_session(tok)
+            close_proxy_session(tok, flask_session.get("user_id"))
         return jsonify({"ok": True})
     @app.route("/api/stream/start", methods=["POST"])
     def api_stream_start():
@@ -633,13 +678,13 @@ def register_stream_routes(app):
         if not (sess.playlist_path and os.path.exists(sess.playlist_path)):
             err = sess.error or "Timeout: kein Segment innerhalb von 30 s"
             logger.warning("[Stream] playlist not ready for %s: %s", token[:8], err)
-            return jsonify({"error": err}), 503
+            return jsonify({"error": _shown_error(err)}), 503
         # Verify at least one .ts reference is present
         try:
             with open(sess.playlist_path) as _pf:
                 if ".ts" not in _pf.read():
                     err = sess.error or "Playlist ohne Segmente"
-                    return jsonify({"error": err}), 503
+                    return jsonify({"error": _shown_error(err)}), 503
         except Exception:
             return jsonify({"error": "Playlist nicht lesbar"}), 503
 
@@ -789,6 +834,9 @@ def register_stream_routes(app):
         language    = (data.get("language") or "").strip()
         if not episode_url or not provider:
             return jsonify({"ok": False, "error": "episode_url/provider fehlt"}), 400
+        refused = refuse_source(episode_url)
+        if refused:
+            return refused
 
         cache_key = (episode_url, provider, language)
         now = time.time()
@@ -876,7 +924,7 @@ def register_stream_routes(app):
         play click for a button that only appears a minute in.
         """
         episode_url = (request.args.get("url") or "").strip()
-        if not episode_url:
+        if not episode_url or refuse_source(episode_url):
             return jsonify({"markers": []})
         try:
             prov = resolve_provider(episode_url)
@@ -961,6 +1009,6 @@ def register_stream_routes(app):
                 if full:
                     err = err + ": " + full
                 sess.error = err
-            return jsonify({"ready": False, "error": err, "alive": False})
-        return jsonify({"ready": ready, "error": sess.error, "alive": alive,
-                        "stderr_tail": stderr_tail})
+            return jsonify({"ready": False, "error": _shown_error(err), "alive": False})
+        return jsonify({"ready": ready, "error": _shown_error(sess.error), "alive": alive,
+                        "stderr_tail": _shown_error(stderr_tail)})

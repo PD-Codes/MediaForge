@@ -19,6 +19,10 @@ What is enforced where:
     home feed         routes/browse.py      (_feed_apply_age_limit)
     search            routes/search.py
     advanced search   routes/search.py
+    pasted site URLs  routes/search.py, routes/stream.py (refuse_source)
+    manga and books   routes/search.py, routes/reading_source.py (refuse_reading)
+    starting one      every route that queues a download or an Auto-Sync job
+                      (refuse_download)
     library + player  routes/library.py, routes/stream.py
     downloads         routes/queue.py
     settings/modules  web/app.py (the blanket route gate)
@@ -121,6 +125,80 @@ def allows_adult() -> bool:
     return limit is None or limit >= 18
 
 
+def source_of(url):
+    """The source_policy.search_sources() entry of the site behind *url*, or
+    None when no content source owns it."""
+    from .routes.direct_link import _site_source_for
+    from .source_policy import search_sources
+    source_id = _site_source_for(url)
+    if source_id is None:
+        # A module's provider and its search source share the item id, but
+        # search_sources() lists them under the search source's site id.
+        from ..providers import _EXTRA_PROVIDERS, resolve_provider
+        from ..search import _EXTRA_SEARCH_SOURCES
+        try:
+            provider = resolve_provider(url)
+        except Exception:
+            return None
+        item_id = next((k for k, p in list(_EXTRA_PROVIDERS.items()) if p is provider), None)
+        source_id = (_EXTRA_SEARCH_SOURCES.get(item_id) or {}).get("site_id") or item_id
+    return next((s for s in search_sources() if s["id"] == source_id), None)
+
+
+def refuse_source(*urls):
+    """The 403 answer when this session may not use the site behind one of
+    *urls*, else None.
+
+    Every route that scrapes or streams a client-supplied site URL calls this
+    first. The rule is the search box's own: an adult or opt-in source has to
+    be switched on; any other switched-off source stays usable while the
+    search still offers it ("Also hide disabled sources from search results"
+    unticked). An unknown site is not refused here -- the route reports it.
+    """
+    from flask import jsonify
+    for url in urls:
+        source = source_of(url)
+        if source is None:
+            continue
+        if source["adult"] and not allows_adult():
+            return jsonify({"error": "not permitted", "code": "age_limited"}), 403
+        if not source["enabled"]:
+            searchable = (not source["adult"] and not source["opt_in"]
+                          and source.get("searchable", True)
+                          and get_setting("sources_hide_in_search", "0") != "1")
+            if not searchable:
+                return jsonify({"error": "This source is switched off in the settings",
+                                "code": "source_disabled"}), 403
+    return None
+
+
+def refuse_reading(title):
+    """The 403 answer when a manga or book (``reading_sources.ReadingTitle``) is
+    rated above the ceiling, else None. These come from modules only, so without
+    a rating they stay closed as well, see :func:`permits`."""
+    from flask import jsonify
+    limit = ceiling()
+    if limit is None or permits({"fsk": title.fsk}, limit, require_rating=True):
+        return None
+    return jsonify({"error": "not permitted", "code": "age_limited"}), 403
+
+
+def refuse_download(*urls):
+    """The 403 answer when this session may not download from *urls*, else None.
+
+    A kids ACCOUNT may not download at all. Not "may download things under the
+    limit": the limit is judged from TMDB metadata that may simply be absent, so
+    an allowed download would be one nobody could vouch for -- and the file it
+    produces then sits in the library forever. The kids MODE (a shared account,
+    PIN-protected) only loses the adult sources: an adult is the one who set it
+    and can step back out of it.
+    """
+    from flask import jsonify
+    if is_kids_account():
+        return jsonify({"error": "not permitted", "code": "age_limited"}), 403
+    return refuse_source(*urls)
+
+
 def rating_of(item) -> "int | None":
     """The age rating carried by a result/library item, or None if unrated.
 
@@ -167,8 +245,59 @@ def filter_items(items, limit=None, require_rating=False) -> list:
     return [item for item in items if permits(item, limit, require_rating)]
 
 
+def known_ratings(names) -> dict:
+    """{name: {"tmdb_id", "fsk"}} for the titles with a known rating, in bulk."""
+    from flask import session
+    from .db import get_title_ratings, get_tmdb_cache_bulk_light
+    country = get_setting("cineinfo_country", "DE") or "DE"
+    try:
+        ui_lang = session.get("ui_language", "de")
+    except Exception:
+        ui_lang = "de"
+    keys = {name: name + "|||" + country + "|||" + ui_lang for name in names if name}
+    known = get_title_ratings(keys, country)
+    # Light projection: only the rating is read here (see db.caches).
+    cached = get_tmdb_cache_bulk_light(list(keys.values())) or {}
+    known.update({name: cached[key] for name, key in keys.items()
+                  if key in cached and cached[key].get("fsk")})
+    return known
+
+
+def filter_tmdb_cards(cards, limit) -> list:
+    """Drop TMDB suggestions (discover hits, recommendations) that are above
+    *limit* or have no known rating.
+
+    TMDB lists every title there is, so unlike a source's own listing an
+    unrated card here means "nobody looked". The cache is keyed by title,
+    hence the id check: a namesake's rating says nothing about this card.
+    """
+    def _name(card):
+        return str(card.get("title") or card.get("name") or "")
+
+    try:
+        cached = known_ratings([_name(c) for c in cards])
+    except Exception:
+        cached = {}
+    out = []
+    for card in cards:
+        hit = cached.get(_name(card)) or {}
+        if (hit.get("tmdb_id") == (card.get("tmdb_id") or card.get("id"))
+                and permits(hit, limit, require_rating=True)):
+            out.append(card)
+    return out
+
+
+def filter_downloads(rows) -> list:
+    """Queue or history rows as a limited session may see them: nothing from an
+    adult source, nothing rated above the ceiling."""
+    if not allows_adult():
+        rows = [r for r in rows if not (source_of(r.get("series_url")) or {}).get("adult")]
+    return filter_library_titles(rows)
+
+
 def filter_library_titles(titles, limit=None) -> list:
-    """Drop library titles rated above the ceiling.
+    """Drop library titles (or home page cards, which say "title" instead of
+    "folder") rated above the ceiling.
 
     A scanned title carries no rating -- the library knows file names, not
     certifications -- so the ratings come from the TMDB cache, looked up in ONE
@@ -188,19 +317,12 @@ def filter_library_titles(titles, limit=None) -> list:
     if limit is None:
         return titles
 
-    from flask import session
-    from .db import get_tmdb_cache_bulk_light
-    country = get_setting("cineinfo_country", "DE") or "DE"
-    try:
-        ui_lang = session.get("ui_language", "de")
-    except Exception:
-        ui_lang = "de"
+    def _name(title):
+        return str(title.get("folder") or title.get("title") or "")
 
-    names = [str(t.get("folder") or "") for t in titles if isinstance(t, dict)]
-    keys = {name: name + "|||" + country + "|||" + ui_lang for name in names if name}
+    names = [_name(t) for t in titles if isinstance(t, dict)]
     try:
-        # Light projection: only the rating is read here (see db.caches).
-        cached = get_tmdb_cache_bulk_light(list(keys.values())) or {}
+        cached = known_ratings(names)
     except Exception:
         return titles          # no cache, no opinion -- do not hide the library
 
@@ -208,7 +330,7 @@ def filter_library_titles(titles, limit=None) -> list:
     for title in titles:
         if not isinstance(title, dict):
             continue
-        hit = cached.get(keys.get(str(title.get("folder") or ""), ""))
+        hit = cached.get(_name(title))
         if permits(hit or {}, limit):
             out.append(title)
     return out

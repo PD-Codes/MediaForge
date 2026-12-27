@@ -4,6 +4,7 @@ Extracted from create_app as a plain route-registration function
 (no Flask blueprint: endpoint names stay bare so url_for() keeps working).
 """
 
+from ..age_gate import refuse_download
 from ..db import add_to_queue
 from ..db import clear_download_history
 from ..db import delete_download_history_entries
@@ -133,6 +134,9 @@ def register_history_routes(app):
         ep_url = entry.get("episode_url")
         if not ep_url:
             return jsonify({"error": "No episode URL stored for this entry"}), 400
+        refused = refuse_download(ep_url)
+        if refused:
+            return refused
         add_to_queue(
             title=entry.get("title") or "",
             series_url=entry.get("series_url") or ep_url,

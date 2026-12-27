@@ -2606,8 +2606,16 @@ a.hp-item:focus-visible {
   box-shadow: 0 6px 18px -8px var(--accent);
 }
 
+/* As long as nothing is searched, the margins of the empty result elements and
+   of the feed doubled the container's own padding under the strip. */
+.home-topstrip + .container .search-head[hidden],
+.home-topstrip + .container .results:empty,
+.home-topstrip + .container .home-feed { margin: 0; }
+
 .home-topstrip .search-bar.home-searchbar {
   flex: 1 1 320px;
+  /* Up to the end of the content column, so the last button lines up with it. */
+  max-width: none;
   /* NOT 0. The bar shares .home-topstrip-inner's row with the Dashboard/
      Discover tabs and the lock/add/customize buttons -- min-width: 0 let it
      shrink indefinitely instead of ever wrapping to its own line, so at

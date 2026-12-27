@@ -1,18 +1,22 @@
 /* -- Homepage Dev Info warning banners ------------------------------------
-   Shown at the top of the homepage (index.html) for every cached Dev Info post
+   Shown at the top of the homepage (index.html) for unread Dev Info posts
    whose type is "warning", "important" or "release" (see app.py's index()
    view). Styled to match the rest of the dark/light theme via variables.css
    tokens. The class names still say "warning" because this is one shared
    banner component -- the per-type variants below only change the accent. */
 
+/* Outside .container, so its width and side padding (base.css) are repeated
+   here: the cards line up with the content below. */
 .devinfo-warning-banners {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  max-width: 900px;
-  margin: 0 auto 22px;
-  padding: 0 4px;
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 20px 32px;
 }
+/* The "no display" notice above the announcements: one gap, not two. */
+.devinfo-warning-banners + .devinfo-warning-banners { padding-top: 0; }
 
 .devinfo-warning-banner {
   position: relative;
@@ -188,8 +192,11 @@
   color: var(--text-primary);
 }
 
+/* The breakpoint of .container (base.css). */
+@media (max-width: 640px) {
+  .devinfo-warning-banners { padding: 16px; }
+}
 @media (max-width: 700px) {
-  .devinfo-warning-banners { margin: 0 auto 18px; }
   .devinfo-warning-banner { padding: 14px 44px 14px 14px; gap: 10px; }
   .devinfo-warning-title { font-size: 0.92rem; }
   .devinfo-warning-body { font-size: 0.84rem; }
@@ -205,7 +212,7 @@
 
   .devinfo-warning-banner {
     flex-direction: column;
-    align-items: flex-start;
+    align-items: stretch;
     padding: 14px 44px 14px 14px;
   }
   .devinfo-warning-icon {

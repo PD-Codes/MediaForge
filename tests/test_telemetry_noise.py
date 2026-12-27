@@ -77,6 +77,7 @@ NOT_OURS = [
     "Unsupported URL: https://serienstream.to/serie",
     "Provider 'OneAnime' not available for movie: https://example.org/x",
     "'VOE' is not available for episode: https://example.org/x",
+    "Das Modul für diese Quelle ist ausgeschaltet oder nicht mehr installiert.",
     "aniworld.to says this series does not exist (HTTP 404) — the URL may have changed",
     "database or disk is full",
     "[WinError 121] Das Zeitlimit für die Semaphore wurde erreicht: 'Z:\\\\Media\\\\Filme'",

@@ -291,15 +291,15 @@ DATA_REGISTRY = {
         "explain": {
             "de": (
                 "Nur, dass die Mediathek geöffnet wird, wie oft und welcher Bereich davon: die "
-                "Übersicht, \"Filme & Serien\", \"eBooks\" oder einer der noch nicht fertigen "
-                "Bereiche (Manga/Comics/Musik). Übertragen wird ausschließlich der Name des "
+                "Übersicht, \"Filme & Serien\", \"eBooks\", \"Manga\", \"Comics\" oder die noch nicht "
+                "fertige Musik. Übertragen wird ausschließlich der Name des "
                 "Bereichs aus einer festen, im Programm hinterlegten Liste -- keine Titel, keine "
                 "Ordner-, Pfad- oder Dateinamen und keine Angabe, wie viel darin liegt."
             ),
             "en": (
                 "Only that the library is opened, how often, and which of its sections: the "
-                "overview, \"Movies & Series\", \"eBooks\" or one of the sections that aren't "
-                "finished yet (manga/comics/music). Nothing but the section name from a fixed list "
+                "overview, \"Movies & Series\", \"eBooks\", \"Manga\", \"Comics\" or the music "
+                "section that isn't finished yet. Nothing but the section name from a fixed list "
                 "built into the program is transmitted -- no titles, no folder, path or file names, "
                 "and no indication of how much is in there."
             ),

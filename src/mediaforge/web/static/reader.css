@@ -27,17 +27,14 @@
 body.reader-open { overflow: hidden; }
 
 .mfr {
-  /* The positioning context for everything inside. Without it the floating
-     header and footer would anchor to the viewport and span the full window
-     while the book column sits at 1100px in the middle -- bars wider than the
-     thing they belong to. */
+  /* The positioning context for everything inside. It fills the window: the
+     paper goes to the edges and only the text keeps a measure. */
   position: relative;
-  width: min(1100px, 100%);
+  width: 100%;
   height: 100%;
-  margin: 0 auto;
   background: var(--mfr-bg);
   color: var(--mfr-fg);
-  box-shadow: 0 0 60px rgba(0, 0, 0, 0.6);
+  outline: none;
 }
 
 /* ---- palettes ------------------------------------------------------
@@ -50,17 +47,23 @@ body.reader-open { overflow: hidden; }
    Sepia is a real paper tone rather than a beige overlay. Day is not pure
    white either -- #fdfdfb takes the hardest edge off a full-screen page. */
 #readerOverlay[data-reader-theme="dark"] .mfr {
-  --mfr-bg: #14141c; --mfr-fg: #e8e8f0; --mfr-chrome: rgba(28, 28, 38, 0.94);
+  color-scheme: dark;
+  --mfr-bg: #14141c; --mfr-fg: #e8e8f0; --mfr-chrome: rgba(28, 28, 38, 0.94); --mfr-panel: #1c1c26;
+  --mfr-select: rgba(150, 130, 255, 0.4);
   --mfr-line: rgba(255, 255, 255, 0.09); --mfr-muted: #9a9aab;
   --mfr-hover: rgba(255, 255, 255, 0.07);
 }
 #readerOverlay[data-reader-theme="sepia"] .mfr {
-  --mfr-bg: #f4ecd8; --mfr-fg: #453a2e; --mfr-chrome: rgba(235, 224, 200, 0.94);
+  color-scheme: light;
+  --mfr-bg: #f4ecd8; --mfr-fg: #453a2e; --mfr-chrome: rgba(235, 224, 200, 0.94); --mfr-panel: #ebe0c8;
+  --mfr-select: rgba(110, 90, 220, 0.3);
   --mfr-line: rgba(74, 63, 53, 0.18); --mfr-muted: #7d6f5f;
   --mfr-hover: rgba(74, 63, 53, 0.08);
 }
 #readerOverlay[data-reader-theme="light"] .mfr {
-  --mfr-bg: #fdfdfb; --mfr-fg: #1b1b20; --mfr-chrome: rgba(244, 244, 247, 0.94);
+  color-scheme: light;
+  --mfr-bg: #fdfdfb; --mfr-fg: #1b1b20; --mfr-chrome: rgba(244, 244, 247, 0.94); --mfr-panel: #f4f4f7;
+  --mfr-select: rgba(110, 90, 220, 0.3);
   --mfr-line: rgba(0, 0, 0, 0.11); --mfr-muted: #6b6b78;
   --mfr-hover: rgba(0, 0, 0, 0.05);
 }
@@ -156,6 +159,17 @@ body.reader-open { overflow: hidden; }
   max-width: var(--mfr-measure, 44rem);
 }
 
+/* Two pages: twice the measure, and a fold between them. */
+.mfr.is-two .mfr-page { max-width: calc(var(--mfr-measure, 44rem) * 2 + 4rem); }
+.mfr.is-two .mfr-page::after {
+  content: "";
+  position: absolute;
+  top: calc(var(--mfr-head-h) + 20px);
+  bottom: calc(var(--mfr-foot-h) + 28px);
+  left: 50%;
+  border-left: 1px solid var(--mfr-line);
+}
+
 /* Both stages are positioned rather than flex children, because epub.js
    measures its container to lay the text out in columns. As a flex item with
    `height: 100%` the percentage resolved against an auto height, so epub.js
@@ -193,15 +207,16 @@ body.reader-open { overflow: hidden; }
   overflow-y: auto;
   overflow-x: auto;
   padding: 12px 0 16px;
-  text-align: center;
-  scroll-behavior: smooth;
+  outline: none;
+  /* Two fingers zoom the pages (reader.js), not the whole app. */
+  touch-action: pan-x pan-y;
+  overscroll-behavior: contain;
 }
 #readerPdf[hidden] { display: none; }
 
 .mfr-pdf-page {
-  display: block;
+  position: relative;
   margin: 0 auto 16px;
-  max-width: calc(100% - 24px);
   /* Width and height are set from the document in reader.js before anything is
      painted, so every page box already has its true size and the scroll offset
      of page N is correct from the first frame. */
@@ -209,6 +224,40 @@ body.reader-open { overflow: hidden; }
   box-shadow: 0 2px 14px rgba(0, 0, 0, 0.35);
   border-radius: 2px;
 }
+.mfr-pdf-page canvas { display: block; width: 100%; height: 100%; }
+
+/* Inverting turns the paper black and the ink white; turning the hue back
+   keeps red red. Not all the way to black, like the dark paper of a book. */
+.is-pdf-dark .mfr-pdf-page { background: #1a1a1a; }
+.is-pdf-dark .mfr-pdf-page canvas { filter: invert(0.9) hue-rotate(180deg); }
+
+/* The PDF's words, invisible and exactly over the picture, so they can be
+   selected. pdf.js positions them; the rules are the ones its viewer ships. */
+.mfr-pdf-text {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  line-height: 1;
+  text-align: initial;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+}
+.mfr-pdf-text span,
+.mfr-pdf-text br {
+  position: absolute;
+  color: transparent;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.mfr-pdf-text span.markedContent { top: 0; height: 0; }
+.mfr-pdf-text ::selection { background: var(--mfr-select); color: transparent; }
+.mfr-pdf-text br::selection { background: transparent; }
+.mfr-pdf-text[data-main-rotation="90"]  { transform: rotate(90deg) translateY(-100%); }
+.mfr-pdf-text[data-main-rotation="180"] { transform: rotate(180deg) translate(-100%, -100%); }
+.mfr-pdf-text[data-main-rotation="270"] { transform: rotate(270deg) translateX(-100%); }
 
 /* ---- comic stage ---------------------------------------------------
    A comic is not a scrolling document: it is one or two pages at a time,
@@ -283,6 +332,37 @@ body.reader-open { overflow: hidden; }
 .mfr-comic-view.is-spread .mfr-comic-img:first-child { border-radius: 2px 0 0 2px; }
 .mfr-comic-view.is-spread .mfr-comic-img:last-child  { border-radius: 0 2px 2px 0; }
 
+/* Read right to left: the lower page of a spread lies on the right. */
+.mfr-comic-view.is-rtl { flex-direction: row-reverse; }
+.mfr-comic-view.is-rtl.is-spread .mfr-comic-img:first-child { border-radius: 0 2px 2px 0; }
+.mfr-comic-view.is-rtl.is-spread .mfr-comic-img:last-child  { border-radius: 2px 0 0 2px; }
+
+/* The strip: page under page without a gap. reader.js sizes the boxes and
+   keeps the reading place itself, hence no scroll anchoring. */
+#readerComic { overflow-anchor: none; }
+.mfr-comic-strip { width: fit-content; min-width: 100%; }
+.mfr-strip-page {
+  margin: 0 auto;
+  background: rgba(128, 128, 128, 0.08);
+}
+.mfr-strip-page img { display: block; width: 100%; height: 100%; }
+.mfr-strip-page.is-broken { box-sizing: border-box; border: 1px dashed var(--mfr-line); }
+.mfr-comic-img.is-broken,
+.mfr-strip-page.is-broken { color: var(--mfr-muted); font-size: 0.8rem; }
+/* They would cover the scroll area and swallow the scrolling over them. */
+.is-strip .mfr-tap,
+.mfr[data-kind="pdf"] .mfr-tap,
+.mfr.is-scrolled .mfr-tap { display: none; }
+
+/* In a book they lie under the text, or its first and last words could not be
+   selected: they are the margins, reader.js handles the edges of the page. */
+.mfr[data-kind="epub"] .mfr-tap { z-index: 0; width: 50%; max-width: none; }
+.mfr[data-kind="epub"] .mfr-page { z-index: 1; pointer-events: none; }
+#readerEpub { pointer-events: auto; }
+
+/* The toast that names the next chapter, above the overlay and its footer. */
+body.reader-open .toast { z-index: 4100; bottom: 96px; }
+
 /* Fitting to the width means the page is expected to be taller than the
    stage, so the row starts at the top instead of centring a page whose
    bottom half is below the fold. */
@@ -330,31 +410,90 @@ body.reader-open { overflow: hidden; }
   text-decoration: underline;
 }
 
-/* ---- table of contents ------------------------------------------- */
+/* ---- side panel --------------------------------------------------- */
 .mfr-toc {
   position: absolute;
-  inset: 0 auto 0 0;
-  width: min(320px, 82%);
+  top: var(--mfr-head-h);
+  bottom: var(--mfr-foot-h);
+  left: 0;
+  width: 380px;
   display: flex;
   flex-direction: column;
-  background: var(--mfr-chrome);
+  background: var(--mfr-panel);
   border-right: 1px solid var(--mfr-line);
   z-index: 4;
 }
 .mfr-toc[hidden] { display: none; }
 
+/* Room for both: the panel stands beside the page instead of over it. */
+@media (min-width: 1200px) {
+  .mfr.has-panel .mfr-stage { left: 380px; }
+}
+
 .mfr-toc-head {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 12px 14px;
+  gap: 4px;
+  padding: 6px 8px 0;
   border-bottom: 1px solid var(--mfr-line);
-  font-size: 0.85rem;
-  font-weight: 600;
 }
-.mfr-toc-head span { flex: 1 1 auto; }
 
-.mfr-toc-list { flex: 1 1 auto; overflow-y: auto; padding: 8px; }
+.mfr-tabs { flex: 1 1 auto; display: flex; min-width: 0; }
+.mfr-tabs button {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 38px;
+  padding: 0 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  color: var(--mfr-muted);
+  font: inherit;
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+.mfr-tabs button[hidden] { display: none; }
+.mfr-tabs button:hover { color: var(--mfr-fg); }
+.mfr-tabs button.active { border-bottom-color: var(--accent); color: var(--mfr-fg); font-weight: 600; }
+
+.mfr-toc-list { flex: 1 1 auto; overflow-y: auto; padding: 8px; overscroll-behavior: contain; }
+.mfr-toc-list[hidden] { display: none; }
+
+.mfr-search {
+  position: sticky;
+  top: -8px;
+  margin: -8px -8px 0;
+  padding: 10px 12px 4px;
+  background: var(--mfr-panel);
+}
+.mfr-search input,
+.mfr-pop textarea {
+  width: 100%;
+  padding: 8px 10px;
+  background: var(--mfr-bg);
+  border: 1px solid var(--mfr-line);
+  border-radius: var(--radius-sm, 8px);
+  color: var(--mfr-fg);
+  font: inherit;
+  font-size: 0.88rem;
+}
+.mfr-search p { min-height: 1.6em; margin-top: 4px; font-size: 0.76rem; color: var(--mfr-muted); }
+.mfr-toc-item mark { background: none; color: var(--accent); font-weight: 700; }
+#readerSearchResults .mfr-toc-item { padding: 6px 11px; line-height: 1.45; }
+#readerSearchResults .is-current { color: var(--mfr-fg); font-weight: inherit; background: var(--mfr-line); }
+
+/* A highlight in the list wears its color on the edge, like a flag in a book. */
+.mfr-toc-item.mfr-hl-item { margin-bottom: 4px; border-left: 3px solid var(--mfr-hue); border-radius: 0 8px 8px 0; }
+.mfr-hl-words {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+.mfr-hl-note { display: block; margin-top: 4px; color: var(--mfr-muted); white-space: pre-line; }
 
 .mfr-toc-item {
   display: block;
@@ -386,20 +525,16 @@ body.reader-open { overflow: hidden; }
 .mfr-toc-item[data-depth="2"] { padding-left: 40px; font-size: 0.8rem; }
 
 .mfr-toc-section {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 12px 12px 5px;
-  font-size: 0.7rem;
-  font-weight: 700;
-  letter-spacing: 0.07em;
-  text-transform: uppercase;
+  padding: 10px 11px 4px;
+  font-size: 0.76rem;
+  font-weight: 600;
   color: var(--mfr-muted);
 }
 .mfr-toc-section[hidden] { display: none; }
 
-/* A bookmark is a row plus a way to drop it. The delete button only appears on
-   hover or focus, so a list of bookmarks reads as a list and not as a form. */
+/* A bookmark is a row plus a way to drop it. With a mouse the delete button only
+   appears on hover or focus, so a list of bookmarks reads as a list and not as a
+   form. */
 .mfr-toc-row {
   display: flex;
   align-items: stretch;
@@ -423,6 +558,7 @@ body.reader-open { overflow: hidden; }
 }
 .mfr-toc-row:hover .mfr-toc-del,
 .mfr-toc-del:focus-visible { opacity: 1; }
+@media (hover: none) { .mfr-toc-del { opacity: 1; } }
 .mfr-toc-del:hover { color: var(--error, #ef4444); }
 .mfr-toc-del svg { width: 14px; height: 14px; }
 
@@ -506,7 +642,6 @@ body.reader-open { overflow: hidden; }
 
 /* ---- responsive --------------------------------------------------- */
 @media (max-width: 720px) {
-  .mfr { width: 100%; }
   .mfr-head { padding: 8px 10px; }
   /* On a phone the footer would otherwise wrap into three rows: the
      progress bar takes its own line and the controls share the next. */
@@ -558,7 +693,7 @@ body.reader-open { overflow: hidden; }
      with the actual height of .mfr-head / .mfr-foot -- three places that drift
      apart the moment one of them carries the number literally. */
   --mfr-head-h: 56px;
-  --mfr-foot-h: 64px;
+  --mfr-foot-h: 56px;
   --mfr-gutter: 0px;
 }
 
@@ -573,9 +708,11 @@ body.reader-open { overflow: hidden; }
 .mfr-sheet {
   position: absolute;
   right: 12px;
-  bottom: calc(var(--mfr-foot-h) - 2px);
+  bottom: calc(var(--mfr-foot-h) + 6px);
   z-index: 6;
-  width: min(320px, calc(100% - 24px));
+  width: min(360px, calc(100% - 24px));
+  max-height: calc(100% - var(--mfr-head-h) - var(--mfr-foot-h) - 12px);
+  overflow-y: auto;
   padding: 6px 4px 10px;
   background: var(--mfr-chrome);
   backdrop-filter: blur(16px);
@@ -598,6 +735,7 @@ body.reader-open { overflow: hidden; }
   gap: 10px;
   padding: 7px 12px;
 }
+.mfr-sheet-row[hidden] { display: none; }
 
 .mfr-sheet-label {
   flex: 0 0 auto;
@@ -671,52 +809,166 @@ body.reader-open { overflow: hidden; }
 }
 
 /* ---- footer contents ---------------------------------------------- */
-.mfr-foot-nav {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  flex-shrink: 0;
-}
-
-.mfr-progress-wrap {
-  flex: 1 1 auto;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-width: 0;
-}
-
 .mfr-chapter {
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   min-width: 0;
+  max-width: 26%;
   font-size: 0.78rem;
   color: var(--mfr-muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.mfr-chapter:empty { display: none; }
 
-/* A hairline that fills, sitting on the very top edge of the footer: the
-   reader glances at it, never aims at it. */
-.mfr-rail {
-  position: absolute;
-  top: -1px;
-  left: 0;
-  right: 0;
-  height: 2px;
+.mfr-where {
+  flex: 0 0 auto;
+  display: flex;
+  gap: 12px;
+  font-size: 0.78rem;
+  color: var(--mfr-muted);
+  white-space: nowrap;
+}
+
+/* The progress line is a control: a thin line to look at, with a target around
+   it that is as high as the buttons. */
+.mfr-seek {
+  -webkit-appearance: none;
+  appearance: none;
+  flex: 1 1 0;
+  min-width: 60px;
+  height: 34px;
+  margin: 0;
   background: transparent;
+  cursor: pointer;
+  --mfr-track: linear-gradient(to right, var(--accent) var(--mfr-at, 0%), var(--mfr-line) var(--mfr-at, 0%));
 }
-.mfr-rail-fill {
-  height: 100%;
-  width: 0;
+.mfr-seek[dir="rtl"] {
+  --mfr-track: linear-gradient(to left, var(--accent) var(--mfr-at, 0%), var(--mfr-line) var(--mfr-at, 0%));
+}
+.mfr-seek:disabled { opacity: 0.4; cursor: default; }
+.mfr-seek::-webkit-slider-runnable-track { height: 4px; border-radius: 2px; background: var(--mfr-track); }
+.mfr-seek::-moz-range-track { height: 4px; border-radius: 2px; background: var(--mfr-track); }
+.mfr-seek::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 16px;
+  height: 16px;
+  margin-top: -6px;
+  border: none;
+  border-radius: 50%;
   background: var(--accent);
-  transition: width 0.25s ease;
 }
+.mfr-seek::-moz-range-thumb { width: 16px; height: 16px; border: none; border-radius: 50%; background: var(--accent); }
+
+.mfr-seek-label {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  max-width: calc(100% - 16px);
+  padding: 6px 10px;
+  transform: translateX(-50%);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: var(--mfr-panel);
+  border: 1px solid var(--mfr-line);
+  border-radius: var(--radius-sm, 8px);
+  font-size: 0.82rem;
+  pointer-events: none;
+}
+.mfr-seek-label[hidden] { display: none; }
+
+.mfr-foot-zoom { display: flex; gap: 8px; flex: 0 0 auto; }
+.mfr-foot-zoom[hidden] { display: none; }
+.mfr-foot-zoom button { flex: 1 0 auto; min-width: 40px; padding: 7px 8px; }
+.mfr-narrow-only { display: none; }
+
+/* ---- the way back after a jump ------------------------------------- */
+.mfr-back {
+  position: absolute;
+  bottom: calc(var(--mfr-foot-h) + 10px);
+  left: 50%;
+  z-index: 5;
+  transform: translateX(-50%);
+  background: var(--mfr-panel);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+}
+.mfr-back:hover { background: var(--mfr-bg); }
+/* Between two pages it is in the fold; beside a single one there is margin. */
+@media (min-width: 1000px) { .mfr:not(.is-two) .mfr-back { left: 16px; transform: none; } }
+@media (min-width: 1200px) {
+  .mfr.is-two.has-panel .mfr-back { left: calc(50% + 190px); }
+  .mfr.has-panel:not(.is-two) .mfr-back { left: 396px; }
+}
+
+/* ---- marks on the page --------------------------------------------- */
+/* Above the frame of the book. Multiplied onto light paper like a marker,
+   screened onto dark paper, so the letters keep their contrast on both. */
+.mfr-marks { position: absolute; top: 0; left: 0; pointer-events: none; mix-blend-mode: multiply; }
+.mfr-marks i { position: absolute; background: var(--mfr-hue); }
+#readerOverlay[data-reader-theme="dark"] #readerEpub .mfr-marks { mix-blend-mode: screen; }
+#readerOverlay[data-reader-theme="dark"] #readerEpub .mfr-marks i { background: var(--mfr-hue-dark); }
+.is-pdf-dark .mfr-marks { mix-blend-mode: screen; }
+.is-pdf-dark .mfr-marks i { background: var(--mfr-hue-dark); }
+.mfr-marks.has-note i { border-bottom: 2px solid var(--mfr-hue-line); }
+
+.mfr-hue--yellow { --mfr-hue: #ffe07a; --mfr-hue-dark: #6b5500; --mfr-hue-line: #b98a00; }
+.mfr-hue--green  { --mfr-hue: #b9e6a3; --mfr-hue-dark: #1f5a26; --mfr-hue-line: #3f9a49; }
+.mfr-hue--blue   { --mfr-hue: #abd3ff; --mfr-hue-dark: #17508a; --mfr-hue-line: #3f86cf; }
+.mfr-hue--pink   { --mfr-hue: #ffbad4; --mfr-hue-dark: #7a2350; --mfr-hue-line: #d05590; }
+.mfr-marks--hit  { --mfr-hue: #ffb45c; --mfr-hue-dark: #a34e00; animation: mfr-hit 3s ease-in forwards; }
+@keyframes mfr-hit { 0%, 70% { opacity: 1; } 100% { opacity: 0; } }
+
+/* ---- popup on the page --------------------------------------------- */
+.mfr-pop {
+  position: absolute;
+  z-index: 6;
+  max-width: min(400px, calc(100% - 16px));
+  padding: 8px;
+  background: var(--mfr-panel);
+  border: 1px solid var(--mfr-line);
+  border-radius: 12px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.3);
+  font-size: 0.88rem;
+  outline: none;
+}
+.mfr-pop[hidden], .mfr-pop [hidden] { display: none; }
+.mfr-pop-text {
+  max-height: 40vh;
+  overflow-y: auto;
+  padding: 4px 6px 8px;
+  line-height: 1.5;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+.mfr-pop-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+#readerNoteForm { width: 380px; max-width: 100%; margin-top: 8px; }
+#readerNoteForm .mfr-pop-bar { justify-content: flex-end; margin-top: 6px; }
+.mfr-pop textarea { display: block; resize: vertical; line-height: 1.5; }
+.mfr-pop-error { margin-top: 6px; font-size: 0.8rem; color: var(--error, #ef4444); }
+.mfr-btn--main { background: var(--accent); border-color: var(--accent); color: #fff; }
+.mfr-btn--main:hover { background: var(--accent-hover, var(--accent)); }
+.mfr-btn.is-armed { border-color: var(--error, #ef4444); color: var(--error, #ef4444); }
+
+.mfr-hue {
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid var(--mfr-line);
+  border-radius: 50%;
+  background: var(--mfr-hue);
+  cursor: pointer;
+}
+.mfr-hue[aria-pressed="true"] { outline: 2px solid var(--mfr-fg); outline-offset: 1px; }
+
+.mfr button:focus-visible,
+.mfr input:focus-visible,
+.mfr textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
 /* ---- reduced motion ------------------------------------------------ */
 @media (prefers-reduced-motion: reduce) {
-  .mfr-head, .mfr-foot, .mfr-sheet, .mfr-rail-fill, .mfr-btn { transition: none; animation: none; }
-  #readerPdf { scroll-behavior: auto; }
+  .mfr-head, .mfr-foot, .mfr-sheet, .mfr-btn { transition: none; animation: none; }
+  .mfr-marks--hit { animation: none; }
 }
 
 /* ---- button refinements for the new chrome ------------------------- */
@@ -753,14 +1005,25 @@ body.reader-open { overflow: hidden; }
 @media (max-width: 720px) {
   .mfr {
     --mfr-head-h: 50px;
-    --mfr-foot-h: 58px;
+    --mfr-foot-h: 76px;
     /* The measure alone leaves no side margin once the column is as wide as
        the phone; a gutter keeps the text off the bezel. */
     --mfr-gutter: 14px;
   }
-  .mfr-sheet { right: 8px; left: 8px; width: auto; bottom: calc(var(--mfr-foot-h) - 2px); }
+  .mfr-sheet { right: 8px; left: 8px; width: auto; }
   .mfr-sheet-label { width: 4.6rem; font-size: 0.73rem; }
-  .mfr-chapter { display: none; }
+  /* Where you are on one line, how to get somewhere else on the next. */
+  .mfr-foot { flex-wrap: wrap; align-content: center; gap: 2px 6px; padding: 4px 8px; }
+  .mfr-foot::before { content: ""; order: 2; flex: 1 0 100%; }
+  .mfr-chapter { flex: 1 1 0; order: 1; max-width: none; padding-left: 6px; font-size: 0.73rem; }
+  .mfr-where { order: 1; margin-left: auto; padding-right: 6px; font-size: 0.73rem; }
+  .mfr-where .mfr-progress-label { font-size: inherit; min-width: 0; }
+  #readerPrevBtn { order: 3; }
+  .mfr-seek { order: 4; }
+  #readerNextBtn { order: 5; }
+  .mfr-btn--aa { order: 6; }
+  .mfr-foot-zoom { display: none; }
+  .mfr-narrow-only:not([hidden]) { display: flex; }
 
   /* Every pixel of a phone screen belongs to the page. reader.js already
      refuses to lay out a spread this narrow, so the gutter is the only
@@ -783,4 +1046,22 @@ body.reader-open { overflow: hidden; }
   border-top: 1px solid var(--border);
   font-size: 0.8rem;
   opacity: 0.75;
+}
+
+/* A finger needs more room than a pointer. */
+@media (pointer: coarse) {
+  .mfr-btn, .mfr-btn--icon, .mfr-btn--aa, .mfr-hue, .mfr-toc-del { min-width: 44px; min-height: 44px; }
+  .mfr-seg button, .mfr-tabs button, .mfr-toc-item, .mfr-seek { min-height: 44px; }
+  .mfr-search input, .mfr-pop textarea { font-size: 16px; } /* smaller, and iOS zooms the page */
+  .mfr-sheet-row { padding-top: 3px; padding-bottom: 3px; }
+  .mfr-pop-bar { gap: 4px; }
+  .mfr-pop-bar .mfr-btn { flex: 1 1 auto; }
+  /* The disc stays small inside its target. */
+  .mfr-hue { padding: 7px; border: none; background-clip: content-box; }
+  /* Bars keep the height the stage is inset by. */
+  .mfr-head, .mfr-foot { padding-top: 5px; padding-bottom: 5px; }
+}
+@media (pointer: coarse) and (max-width: 720px) {
+  .mfr-head { padding: 2px 6px; gap: 4px; }
+  .mfr-foot { padding-top: 2px; padding-bottom: 2px; }
 }

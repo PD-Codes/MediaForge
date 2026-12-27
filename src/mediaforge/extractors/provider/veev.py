@@ -16,10 +16,9 @@ Two entry points build on that:
   the browser and performs the actual transfer via plain HTTP range
   requests (using those captured cookies) in parallel chunks for speed.
 
-Used by: models/filmpalast_to/episode.py and models/megakino_to/{episode,movie}.py
-call download_from_veev directly (VeeV needs the two-step
-browser-then-HTTP flow, so it bypasses the generic
-extractors.provider_functions dispatch used for other hosters).
+Used by: models/common/common.py's download(), which has download_from_veev
+write the raw stream into a temp file and then tags, merges and moves it like
+any other hoster's.
 """
 import logging
 import re
@@ -176,7 +175,7 @@ def _extract_veev_details(
 
 
 # -----------------------------------------------------------------------
-# Public standalone download function (called from FilmPalast episode)
+# Public standalone download function (called from models/common/common.py)
 # -----------------------------------------------------------------------
 def download_from_veev(
     embed_url: str,
@@ -188,6 +187,9 @@ def download_from_veev(
 
     Launches Playwright to extract the CDN URL and cookies, then closes it and
     performs parallel range requests using python requests to bypass individual thread limits.
+
+    output_path must be a temp file: it is truncated up front and deleted when
+    the download fails or is canceled.
     """
     if not embed_url:
         raise ValueError("embed_url darf nicht leer sein")

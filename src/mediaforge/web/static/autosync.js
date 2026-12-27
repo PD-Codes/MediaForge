@@ -678,7 +678,7 @@ function _buildJobCard(job, grayed) {
 
   const statsHtml = `
     <div class="sync-card-stats">
-      <div class="sync-stat-row"><span class="sync-stat-label">${t('Episoden','Episodes')}</span><span class="sync-stat-value">${local} / ${total}</span></div>
+      <div class="sync-stat-row"><span class="sync-stat-label">${job.reading ? t('Kapitel','Chapters') : t('Episoden','Episodes')}</span><span class="sync-stat-value">${local} / ${total}</span></div>
       <div class="sync-stat-row"><span class="sync-stat-label">${t('Letzter Run','Last run')}</span><span class="sync-stat-value ${lastResultClass}">${lastResultText}</span></div>
       <div class="sync-stat-row"><span class="sync-stat-label">${t('Geprüft','Checked')}</span><span class="sync-stat-value">${lastCheckText}</span></div>
       <div class="sync-stat-row"><span class="sync-stat-label">${t('Nächster Check','Next check')}</span><span class="sync-stat-value">${nextCheckText}</span></div>
@@ -1145,7 +1145,7 @@ function _buildCompactCard(job, grayed) {
         <span class="queue-meta-pill">${esc(job.language)}</span>
         <span class="queue-meta-pill">${esc(job.provider)}</span>
       </div>
-      <div class="sync-stat-row"><span class="sync-stat-label">${t('Episoden','Episodes')}</span><span class="sync-stat-value">${local} / ${total}</span></div>
+      <div class="sync-stat-row"><span class="sync-stat-label">${job.reading ? t('Kapitel','Chapters') : t('Episoden','Episodes')}</span><span class="sync-stat-value">${local} / ${total}</span></div>
       <div class="sync-progress-bar"><div class="sync-progress-fill" style="width:${pct}%"></div></div>
       <div class="sync-card-actions">
         ${autosyncCanManage ? `<button class="btn btn-ghost sync-card-btn" onclick="openEditModal(${job.id})" title="${t('Bearbeiten','Edit')}">${editSvg}</button>` : ''}
@@ -1239,6 +1239,18 @@ document.addEventListener("mf-multiselect-change", (e) => {
   if (e.target && e.target.id === "editExtraLanguages" && _editExtraSync) _editExtraSync();
 });
 
+/** The languages a manga or book is offered in; just the job's own one while
+ *  the source does not answer. */
+async function readingLanguages(job) {
+  try {
+    const res = await fetch("/api/seasons?url=" + encodeURIComponent(job.series_url));
+    const langs = ((await res.json()).seasons || []).map((s) => s.language);
+    return langs.includes(job.language) ? langs : [job.language].concat(langs);
+  } catch (e) {
+    return [job.language];
+  }
+}
+
 async function openEditModal(id) {
   try {
     const res = await fetch("/api/autosync");
@@ -1254,16 +1266,22 @@ async function openEditModal(id) {
     document.getElementById("editJobTitle").textContent =
       job.title || t("Unbekannt", "Unknown");
 
+    // A manga or a book: one language, no hoster, no audio tracks, no seasons.
+    const reading = !!job.reading;
+    document.getElementById("editProvider").closest(".settings-row").hidden = reading;
+    document.getElementById("editFilterLabel").hidden = reading;
+
     // Rebuild language dropdown based on lang separation setting
     const langSelect = document.getElementById("editLanguage");
     langSelect.innerHTML = "";
-    if (langSepEnabled) {
+    if (langSepEnabled && !reading) {
       const opt = document.createElement("option");
       opt.value = "All Languages";
       opt.textContent = t("Alle Sprachen", "All Languages");
       langSelect.appendChild(opt);
     }
-    ["German Dub", "English Sub", "German Sub", "English Dub", "English Dub (German Sub)"].forEach((l) => {
+    (reading ? await readingLanguages(job)
+      : ["German Dub", "English Sub", "German Sub", "English Dub", "English Dub (German Sub)"]).forEach((l) => {
       const opt = document.createElement("option");
       opt.value = l;
       opt.textContent = l;
@@ -1274,7 +1292,7 @@ async function openEditModal(id) {
     // separation — but a job that already uses one keeps showing it either way,
     // so the dropdown never misrepresents what the job is set to.
     const _jobUsesGroup = String(job.language || "").indexOf("group:") === 0;
-    if (languageGroupsCache.length && (langSepEnabled || _jobUsesGroup)) {
+    if (languageGroupsCache.length && !reading && (langSepEnabled || _jobUsesGroup)) {
       const optgroup = document.createElement("optgroup");
       optgroup.label = t("Sprachgruppen", "Language groups");
       languageGroupsCache.forEach((g) => {
@@ -1305,7 +1323,7 @@ async function openEditModal(id) {
     function rebuildEditExtras() {
       if (!extraRow || !extraRoot) return;
       const primary = langSelect.value;
-      const usable = primary.indexOf("group:") !== 0 && primary !== "All Languages";
+      const usable = !reading && primary.indexOf("group:") !== 0 && primary !== "All Languages";
       const options = usable
         ? Array.from(langSelect.options)
             .map((o) => o.value)
@@ -1360,7 +1378,11 @@ async function openEditModal(id) {
     const pathSelect = document.getElementById("editPath");
     while (pathSelect.options.length > 1) pathSelect.remove(1);
     await loadCustomPathsForEdit();
-    customPathsCache.forEach(function (p) {
+    // For a manga or a book only the folders its library reads.
+    const paths = reading
+      ? (await (await fetch("/api/custom-paths?url=" + encodeURIComponent(job.series_url))).json()).paths
+      : customPathsCache;
+    paths.forEach(function (p) {
       const opt = document.createElement("option");
       opt.value = p.id;
       opt.textContent = p.name + " (" + p.path + ")";
@@ -1399,6 +1421,7 @@ async function openEditModal(id) {
         seriesUrl: job.series_url,
         existingFilter: existingFilter,
         customPaths: customPathsCache,
+        reading: job.reading,
       });
     }
 
@@ -1420,7 +1443,7 @@ async function saveEdit() {
   const pathVal = document.getElementById("editPath").value;
   const pathActionEl = document.getElementById("editPathUnavailableAction");
   if (_editPicker && !_editPicker.validate()) {
-    showToast(t("Ungültiger Episodenbereich (z. B. „1-12“).", "Invalid episode range (e.g. \"1-12\")."));
+    showToast(t("Bitte die Auswahl prüfen.", "Please check the selection."));
     return;
   }
   const body = {

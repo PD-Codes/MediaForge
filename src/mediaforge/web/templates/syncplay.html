@@ -28,7 +28,7 @@
         <input type="password" id="spPwInput" placeholder="{{ _('If the room is protected') }}" autocomplete="off" />
       </div>
       <button class="sp-btn sp-btn-primary" id="spJoinBtn" onclick="SP.join()">{{ _('Enter room') }}</button>
-      <p class="sp-lobby-hint">{{ _('Share the room link with friends — they can join without an account.') }}</p>
+      <p class="sp-lobby-hint" id="spLobbyHint">{{ _('Share the room link with friends — they can join without an account.') }}</p>
     </div>
 
     <div class="sp-rooms" id="spRooms" hidden>

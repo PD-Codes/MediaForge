@@ -14,7 +14,10 @@ makes chat, ready-checks and "follow the host" trivial — we own both ends.
 Design:
   * One ``Room`` per room name, holding ``Member`` objects.
   * The member who creates the room is the **host**; if the host leaves, the
-    oldest remaining member inherits it.
+    oldest remaining logged-in member inherits it. A guest never becomes host:
+    a room with only guests has no host until a logged-in user joins.
+  * Guests (no login) need a live invite code to join, and see an opaque
+    ``media_ref`` instead of the server path of the room's file.
   * Each member has a ``queue.Queue`` that the member's SSE stream drains. All
     state changes are broadcast as small JSON events.
 
@@ -82,12 +85,23 @@ REACTIONS = ("\U0001F44D", "\U0001F602", "\U0001F62E", "\U0001F622",
 # Live invite links per room. A host who genuinely needs more simultaneous
 # links than this is doing something other than inviting friends.
 MAX_INVITES = 20
+# Default lifetime of an invite. Long enough for a link sent in the afternoon
+# and for a guest who drops out late in the movie and has to join again.
+INVITE_MINUTES = 12 * 60
 # Per-member event backlog before we force a full resync instead of leaking memory.
 EVENT_BACKLOG = 500
 
 
 class RoomError(Exception):
     """Join refused (banned, full, wrong password)."""
+
+
+class InviteRequired(RoomError):
+    """Join refused: a guest came without a live invite for this room."""
+
+    def __init__(self):
+        super().__init__("Für diesen Raum wird ein gültiger Einladungslink "
+                         "vom Host benötigt.")
 
 
 # ── Telemetry (stage 3: detail.syncplay) ────────────────────────────────────
@@ -327,6 +341,8 @@ class Room:
 
         # Currently selected media (announced by the host).
         self.media: dict | None = None
+        # What guests get in place of media["file"]; new for every selection.
+        self.media_ref: str | None = None
         self.history: list[dict] = []
 
         # Moderation / access control.
@@ -371,7 +387,7 @@ class Room:
         name = self._unique_name(name or ("Guest" if is_guest else "User"))
         m = Member(token, name, is_guest, device, ip)
         self.members[token] = m
-        if self.host_token is None:
+        if self.host_token is None and not is_guest:
             self.host_token = token
         self._empty_since = None
         return m
@@ -405,11 +421,9 @@ class Room:
             return None
         ended_count = len(self.members) + 1
         if token == self.host_token:
-            # Transfer host to the longest-present remaining member.
-            self.host_token = None
-            if self.members:
-                oldest = min(self.members.values(), key=lambda x: x.joined_at)
-                self.host_token = oldest.token
+            # Transfer host to the longest-present remaining logged-in member.
+            users = [x for x in self.members.values() if not x.is_guest]
+            self.host_token = min(users, key=lambda x: x.joined_at).token if users else None
         if not self.members:
             self._empty_since = time.time()
         return ended_count
@@ -441,6 +455,11 @@ class Room:
                 ended_counts.append(count)
         return dropped
 
+    def has_invite(self, code: str | None) -> bool:
+        with self.lock:
+            entry = self.invites.get((code or "").strip())
+            return bool(entry) and not _invite_expired(entry)
+
     # -- readiness ----------------------------------------------------------
     def all_ready(self) -> bool:
         return all(m.ready and not m.buffering for m in self.members.values())
@@ -457,6 +476,17 @@ class Room:
         if m:
             self._enqueue(m, event)
 
+    def _guest_view(self, payload: dict) -> dict:
+        """*payload* (event or snapshot) without server paths."""
+        out = dict(payload)
+        if (out.get("media") or {}).get("file"):
+            out["media"] = dict(out["media"], file=self.media_ref)
+        if "item" in out:
+            out["item"] = dict(out["item"], file=None)
+        if "history" in out:
+            out["history"] = [dict(h, file=None) for h in out["history"]]
+        return out
+
     def _enqueue(self, m: Member, event: dict) -> None:
         if m._queued > EVENT_BACKLOG:
             # The consumer fell too far behind — flush and tell it to resync.
@@ -469,7 +499,7 @@ class Room:
             m.q.put({"type": "resync"})
             m._queued += 1
             return
-        m.q.put(event)
+        m.q.put(self._guest_view(event) if m.is_guest else event)
         m._queued += 1
 
     # -- snapshots ----------------------------------------------------------
@@ -493,7 +523,7 @@ class Room:
         }
 
     def snapshot(self, token: str) -> dict:
-        return {
+        snap = {
             "room": self.name,
             "you": self.members[token].name if token in self.members else None,
             "is_host": token == self.host_token,
@@ -511,6 +541,8 @@ class Room:
             "has_password": bool(self.password),
             "history": self.history[-20:],
         }
+        m = self.members.get(token)
+        return snap if m and not m.is_guest else self._guest_view(snap)
 
 
 # ── Registry ────────────────────────────────────────────────────────────────
@@ -544,9 +576,11 @@ def _reap() -> None:
 
 
 def join(room_name: str, name: str, is_guest: bool, device: str = "",
-         ip: str = "", password: str | None = None) -> tuple[str, Room, dict]:
+         ip: str = "", password: str | None = None,
+         code: str | None = None) -> tuple[str, Room, dict]:
     """Create/join a room. Returns (token, room, snapshot). Raises RoomError
-    when access is refused (banned / full / wrong password)."""
+    when access is refused (banned / full / wrong password), InviteRequired
+    when a guest has no live invite *code* for this room."""
     _reap()
     room_name = (room_name or "").strip()
     if not room_name:
@@ -556,11 +590,11 @@ def join(room_name: str, name: str, is_guest: bool, device: str = "",
     with _registry_lock:
         room = _rooms.get(room_name)
         is_new = room is None
-        if is_new and is_guest:
+        if is_guest and (is_new or not room.has_invite(code)):
             # Guests are *invited* to existing rooms — they may not create a new
-            # room, nor resurrect one the host just closed. Only logged-in users
-            # create rooms.
-            raise RoomError("Dieser Raum existiert nicht (mehr).")
+            # room, nor resurrect one the host just closed. Same answer for an
+            # unknown room, so guessing names does not reveal which ones exist.
+            raise InviteRequired()
         if is_new:
             room = Room(room_name)
             _rooms[room_name] = room
@@ -574,6 +608,10 @@ def join(room_name: str, name: str, is_guest: bool, device: str = "",
                     raise RoomError("Falsches Raum-Passwort.")
                 if room.max_members and len(room.members) >= room.max_members:
                     raise RoomError("Der Raum ist voll.")
+            # Spent only now, after every other refusal; the invite may have
+            # been revoked since the check above.
+            if is_guest and not consume_invite(code):
+                raise InviteRequired()
             member = room.add_member(name, is_guest, device, ip)
             _token_index[member.token] = room_name
             snap = room.snapshot(member.token)
@@ -613,17 +651,19 @@ def valid_token(token: str) -> bool:
     return (token or "").strip() in _token_index
 
 
-def media_file_for_token(token: str) -> "str | None":
-    """The file the token's room is currently watching, or None.
+def file_for_media_ref(token: str, ref) -> "str | None":
+    """The real path behind *ref*, or None unless *ref* is what the token's
+    room is watching right now.
 
     A guest token proves membership in a room, not permission to read the whole
-    library. This is what lets the stream endpoints check that a guest is
-    asking for the file their room is actually playing.
+    library: the ref is the only thing a guest can ask the stream endpoints for.
     """
-    room = room_for_token((token or "").strip())
+    room = room_for_token(token)
     if not room:
         return None
     with room.lock:
+        if not ref or ref != room.media_ref:
+            return None
         return (room.media or {}).get("file")
 
 
@@ -709,6 +749,8 @@ def report(token: str, position: float, paused: bool, buffering: bool = False,
         m.touch()
         m.position = float(position)
         m.paused = bool(paused)
+        if file and file == room.media_ref:
+            file = room.media.get("file")
         if file is not None and file != m.file:
             m.file = file
             room.broadcast(room.members_event())
@@ -807,7 +849,7 @@ def react(token: str, emoji: str) -> bool:
 # Invite links
 # ---------------------------------------------------------------------------
 
-def create_invite(host_token: str, *, minutes: int = 60,
+def create_invite(host_token: str, *, minutes: int = INVITE_MINUTES,
                   uses: int | None = None) -> dict | None:
     """Host creates a shareable invite. Returns ``{"code", "expires_at", ...}``.
 
@@ -817,7 +859,7 @@ def create_invite(host_token: str, *, minutes: int = 60,
     room = _host_room(host_token)
     if not room:
         return None
-    minutes = max(1, min(int(minutes or 60), 60 * 24 * 7))
+    minutes = max(1, min(int(minutes or INVITE_MINUTES), 60 * 24 * 7))
     if uses is not None:
         uses = max(1, min(int(uses), 100))
 
@@ -929,6 +971,7 @@ def set_media(token: str, media: dict | None) -> bool:
             return False  # only the host drives media selection
         previous_file = (room.media or {}).get("file")
         room.media = media
+        room.media_ref = secrets.token_urlsafe(12) if media else None
         # New media → reset playstate to the start, paused. History is only
         # recorded once playback actually starts (see control()).
         room.gated = False
@@ -961,6 +1004,7 @@ def start_countdown(token: str, media: dict | None, seconds: int = 10) -> bool:
             return False
         previous_file = (room.media or {}).get("file")
         room.media = media
+        room.media_ref = secrets.token_urlsafe(12) if media else None
         room.gated = False
         room._set_playstate(0.0, paused=True, set_by=m.name)
         room.broadcast({"type": "countdown", "media": media,
@@ -1109,7 +1153,7 @@ def transfer_host(host_token: str, target_name: str) -> bool:
         return False
     with room.lock:
         t = _find_by_name(room, target_name)
-        if not t:
+        if not t or t.is_guest:
             return False
         room.host_token = t.token
         room.broadcast({"type": "host", "name": t.name})

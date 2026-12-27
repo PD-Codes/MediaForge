@@ -1,7 +1,7 @@
 /* ============================================================
    Library — Comics
    ============================================================
-   Only loaded on /library/comics. The shelf reuses the poster grid and the
+   Only loaded on /library/comics and /library/manga. The shelf reuses the poster grid and the
    row/badge primitives from library_core.css; what is here is what a comic
    run has and a film or a novel does not: an issue count on the cover, a
    series subtitle (volume · year · publisher), the expanded issue list, and

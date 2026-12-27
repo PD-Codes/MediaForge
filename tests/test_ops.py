@@ -1297,7 +1297,8 @@ def test_rate_limited_per_member(room):
 
     # A second member has their own budget: one enthusiastic person must not
     # be able to silence everybody else.
-    other, _r, _s = sp.join("pytest-party", "Guest", is_guest=True)
+    other, _r, _s = sp.join("pytest-party", "Guest", is_guest=True,
+                             code=sp.create_invite(room)["code"])
     assert sp.react(other, sp.REACTIONS[2]) is True
 
 
@@ -1318,7 +1319,8 @@ def test_host_can_invite_and_the_code_resolves(room):
 def test_guests_cannot_create_invites(room):
     """A guest handing out further invites is how a private room stops being
     one."""
-    guest, _r, _s = sp.join("pytest-party", "Guest2", is_guest=True)
+    guest, _r, _s = sp.join("pytest-party", "Guest2", is_guest=True,
+                             code=sp.create_invite(room)["code"])
     assert sp.create_invite(guest) is None
 
 
@@ -1375,3 +1377,316 @@ def test_lifetime_is_clamped(room):
 def test_unknown_code_resolves_to_nothing():
     assert sp.resolve_invite("nope") is None
     assert sp.resolve_invite("") is None
+
+
+# ---------------------------------------------------------------------------
+# Visitors without a login
+# ---------------------------------------------------------------------------
+
+@pytest.fixture()
+def party(app, users, tmp_path, monkeypatch):
+    """A room over HTTP: ``host`` is logged in, ``guest`` is not. The library
+    holds e1.mkv and e2.mkv; ``started`` collects what the transcoder got."""
+    from types import SimpleNamespace
+    from mediaforge.web import transcoder
+    from mediaforge.web.db import get_setting, set_setting
+
+    library = tmp_path / "library"
+    library.mkdir()
+    for name in ("e1.mkv", "e2.mkv"):
+        (library / name).write_bytes(b"x")
+    outside = tmp_path / "secret.mkv"
+    outside.write_bytes(b"x")
+
+    started = []
+
+    def fake_start(path, start_pos=0.0, **_kw):
+        started.append(path)
+        return "tok", SimpleNamespace(copy_video=False, encoder="x", start_pos=start_pos)
+
+    monkeypatch.setattr(transcoder, "probe_file", lambda *_a, **_k: {"duration": 10})
+    monkeypatch.setattr(transcoder, "start_or_join_session", fake_start)
+
+    saved = {k: get_setting(k, "") for k in ("syncplay_enabled", "download_path")}
+    set_setting("syncplay_enabled", "1")
+    set_setting("download_path", str(library))
+
+    def login(client, who="user"):
+        with client.session_transaction() as sess:
+            sess["user_id"] = users[who]
+            sess["user_name"] = "test-" + who
+            sess["user_role"] = who
+
+    def post(client, action, /, **body):
+        resp = client.post("/api/syncplay/" + action, json=body)
+        return resp.status_code, resp.get_json()
+
+    host, guest = app.test_client(), app.test_client()
+    login(host)
+    _status, joined = post(host, "join", room="http-party")
+    yield SimpleNamespace(
+        host=host, guest=guest, host_token=joined["token"], login=login, post=post,
+        library=library, outside=outside, started=started,
+        invite=lambda **kw: post(host, "invite", token=joined["token"], **kw)[1]["code"],
+        pick=lambda name: post(host, "episode", token=joined["token"], media={
+            "title": "Show", "file": str(library / name)}),
+        play=lambda client, path, **kw: client.post(
+            "/api/stream/start", json=dict(kw, path=path)).status_code,
+        events=lambda token: list(sp.subscribe(token).queue))
+    sp.close_by_name("http-party")
+    for key, value in saved.items():
+        set_setting(key, value)
+
+
+def test_a_guest_needs_a_live_invite(party, monkeypatch):
+    def join(code=None):
+        return party.post(party.guest, "join", room="http-party", username="G", code=code)
+
+    status, body = join()
+    assert (status, body["code"]) == (403, "invite_required")
+    assert join("nope") == (status, body)
+    # An unknown room answers the same, so names cannot be guessed.
+    assert party.post(party.guest, "join", room="no-such-room", username="G") == (status, body)
+
+    single = party.invite(uses=1)
+    assert join(single)[0] == 200
+    assert join(single)[0] == 403, "a used-up invite still works"
+
+    revoked = party.invite()
+    party.post(party.host, "invite/revoke", token=party.host_token, code=revoked)
+    assert join(revoked)[0] == 403
+
+    expired = party.invite(minutes=1)
+    real_time = time.time
+    monkeypatch.setattr(sp.time, "time", lambda: real_time() + 90)
+    assert join(expired)[0] == 403
+
+
+def test_an_invite_only_opens_its_own_room(party, room):
+    status, _ = party.post(party.guest, "join", room="pytest-party", username="G",
+                           code=party.invite())
+    assert status == 403
+
+
+def test_a_refused_join_does_not_spend_the_invite(party):
+    party.post(party.host, "password", token=party.host_token, password="pw")
+    code = party.invite(uses=1)
+    join = {"room": "http-party", "username": "G", "code": code}
+    assert party.post(party.guest, "join", password="wrong", **join)[0] == 403
+    assert party.post(party.guest, "join", password="pw", **join)[0] == 200
+
+
+def test_the_default_invite_lasts_a_movie_night(party, monkeypatch):
+    code = party.invite()
+    real_time = time.time
+    monkeypatch.setattr(sp.time, "time", lambda: real_time() + 5 * 3600)
+    assert sp.resolve_invite(code) == "http-party"
+
+
+def test_a_guest_never_becomes_host(party):
+    code = party.invite()
+    _, joined = party.post(party.guest, "join", room="http-party", username="G", code=code)
+    token = joined["token"]
+    assert party.post(party.host, "transfer-host", token=party.host_token, name="G")[0] == 403
+
+    party.post(party.host, "leave", token=party.host_token)
+    snap = party.guest.get("/api/syncplay/snapshot?token=" + token).get_json()["snapshot"]
+    assert snap["host"] is None and snap["is_host"] is False
+    assert party.post(party.guest, "episode", token=token, media=None)[0] == 403
+    assert party.post(party.guest, "password", token=token, password="mine")[0] == 403
+
+    # Everybody gone, the invite still live: the next guest is no host either.
+    party.post(party.guest, "leave", token=token)
+    _, again = party.post(party.guest, "join", room="http-party", username="G", code=code)
+    assert again["snapshot"]["is_host"] is False
+
+    _, back = party.post(party.host, "join", room="http-party")
+    assert back["snapshot"]["is_host"] is True
+
+
+def test_the_host_role_passes_over_guests_to_a_logged_in_member(party, app):
+    party.post(party.guest, "join", room="http-party", username="G", code=party.invite())
+    other = app.test_client()
+    party.login(other, "admin")
+    _, joined = party.post(other, "join", room="http-party")
+    assert joined["snapshot"]["is_host"] is False
+    party.post(party.host, "leave", token=party.host_token)
+    snap = other.get("/api/syncplay/snapshot?token=" + joined["token"]).get_json()["snapshot"]
+    assert snap["is_host"] is True
+
+
+def test_a_restored_room_waits_for_a_logged_in_user(party):
+    sp.ensure_room("restored-party")
+    try:
+        status, _ = party.post(party.guest, "join", room="restored-party", username="G")
+        assert status == 403
+        _, joined = party.post(party.host, "join", room="restored-party")
+        assert joined["snapshot"]["is_host"] is True
+    finally:
+        sp.close_by_name("restored-party")
+
+
+def test_a_guest_gets_no_paths_from_a_failed_stream(party, monkeypatch, tmp_path):
+    from collections import deque
+    from types import SimpleNamespace
+
+    from mediaforge.web import transcoder
+
+    message = "Error opening input file /media/Show S01E03.mkv"
+    done = threading.Event()
+    done.set()
+    broken = SimpleNamespace(is_alive=lambda: False, playlist_path=None, error=message,
+                             _stderr_buf=deque([message.encode()]), _playlist_ready=done)
+    empty = tmp_path / "index.m3u8"
+    empty.write_text("#EXTM3U")
+    running = SimpleNamespace(**dict(vars(broken), is_alive=lambda: True, playlist_path=str(empty)))
+    party.post(party.guest, "join", room="http-party", username="G", code=party.invite())
+    for sess in (broken, running):
+        monkeypatch.setattr(transcoder, "get_session", lambda token, _s=sess: _s)
+        for view in ("status", "index.m3u8"):
+            assert "/media/" in party.host.get("/api/stream/t/" + view).get_data(as_text=True)
+            answer = party.guest.get("/api/stream/t/" + view)
+            assert answer.get_json()["error"] == "ffmpeg"
+            assert "/media/" not in answer.get_data(as_text=True)
+
+
+@pytest.mark.parametrize("countdown", [None, 5])
+def test_the_host_can_only_select_what_they_may_play(party, app, monkeypatch, countdown):
+    from mediaforge.web import age_gate
+    from mediaforge.web.db import get_db, set_tmdb_cache
+    from mediaforge.web.routes import library
+
+    def pick(path):
+        return party.post(party.host, "episode", token=party.host_token, countdown=countdown,
+                          media={"title": "Show", "file": str(path)})[0]
+
+    e1 = party.library / "e1.mkv"
+    assert pick(party.outside) == 404
+    assert pick(party.library / "missing.mkv") == 404
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(library, "lib_current_scope", lambda: ["some-other-location"])
+        assert pick(e1) == 404
+
+    conn = get_db()
+    conn.execute("INSERT INTO download_history (title, target_path) VALUES (?, ?)",
+                 ("Adults only party", str(e1.resolve())))
+    conn.commit()
+    conn.close()
+    for lang in ("de", "en"):
+        set_tmdb_cache("Adults only party|||DE|||" + lang, {"fsk": "18"})
+    try:
+        with monkeypatch.context() as limited:
+            limited.setattr(age_gate, "ceiling", lambda: 6)
+            assert pick(e1) == 403
+        assert sp.room_for_token(party.host_token).media is None
+
+        # The host token alone is not enough: without a session there is no
+        # account whose limits could apply.
+        assert party.post(app.test_client(), "episode", token=party.host_token,
+                          media={"title": "Show", "file": str(e1)})[0] == 403
+        assert pick(e1) == 200
+    finally:
+        conn = get_db()
+        conn.execute("DELETE FROM download_history WHERE title = 'Adults only party'")
+        conn.commit()
+        conn.close()
+
+
+def test_the_room_list_is_empty_without_a_login(party):
+    assert party.guest.get("/api/syncplay/rooms").get_json() == {"rooms": []}
+    party.post(party.guest, "join", room="http-party", username="G", code=party.invite())
+    assert party.guest.get("/api/syncplay/rooms").get_json() == {"rooms": []}
+    names = [r["name"] for r in party.host.get("/api/syncplay/rooms").get_json()["rooms"]]
+    assert "http-party" in names
+
+
+def test_a_guest_follows_the_room_from_invite_to_reload(party):
+    e1, e2 = str(party.library / "e1.mkv"), str(party.library / "e2.mkv")
+    assert party.pick("e1.mkv")[0] == 200
+    code = party.invite()
+    page = party.guest.get("/syncplay?invite=" + code).get_data(as_text=True)
+    assert 'data-invite-room="http-party"' in page
+
+    _, joined = party.post(party.guest, "join", room="http-party", username="G", code=code)
+    token, first = joined["token"], joined["snapshot"]["media"]["file"]
+    assert joined["snapshot"]["media"]["title"] == "Show"
+    party.post(party.host, "control", token=party.host_token, action="play", position=0)
+
+    # Only the room's marker plays, and it plays the room's file.
+    assert party.play(party.guest, first, syncplay_token=token) == 200
+    assert party.started == [e1]
+    for path in (e1, e2, "", None, [first]):
+        assert party.play(party.guest, path, syncplay_token=party.host_token) == 403
+    assert party.started == [e1]
+
+    # The guest reporting the marker is watching the same thing as the host.
+    party.post(party.host, "report", token=party.host_token, file=e1)
+    party.post(party.guest, "report", token=token, file=first)
+    members = [e for e in party.events(token) if e["type"] == "members"][-1]["members"]
+    assert not any(m["different"] for m in members)
+
+    # Next episode: the guest follows, the old marker is spent.
+    assert party.post(party.host, "episode", token=party.host_token, countdown=5,
+                      media={"title": "Show", "file": e2})[0] == 200
+    events = party.events(token)
+    second = [e for e in events if e["type"] == "countdown"][-1]["media"]["file"]
+    assert party.play(party.guest, first) == 403
+    assert party.play(party.guest, second, syncplay_token=token) == 200
+    assert party.started == [e1, e2]
+
+    # Reload: back in with the stored token, no invite needed.
+    party.post(party.host, "invite/revoke", token=party.host_token, code=code)
+    snap = party.guest.get("/api/syncplay/snapshot?token=" + token).get_json()["snapshot"]
+    assert snap["you"] == "G" and snap["media"]["file"] == second
+    assert len(snap["history"]) == 1
+    assert party.play(party.guest, second) == 200
+
+    for seen in (joined, events, snap):
+        assert str(party.library) not in json.dumps(seen)
+    # Logged-in members keep the real path: "next episode" looks it up.
+    host_events = party.events(party.host_token)
+    assert [e for e in host_events if e["type"] == "countdown"][-1]["media"]["file"] == e2
+
+    # Logging in on the same browser must not strand the player on a marker.
+    party.login(party.guest)
+    assert party.play(party.guest, second, syncplay_token=token) == 200
+    assert party.started[-1] == e2
+
+
+@pytest.mark.parametrize("action", ["kick", "ban"])
+def test_a_removed_guest_cannot_resume(party, action):
+    party.pick("e1.mkv")
+    code = party.invite(uses=1)
+    _, joined = party.post(party.guest, "join", room="http-party", username="G", code=code)
+    token, marker = joined["token"], joined["snapshot"]["media"]["file"]
+    assert party.post(party.host, action, token=party.host_token, name="G")[0] == 200
+    assert party.guest.get("/api/syncplay/snapshot?token=" + token).status_code == 404
+    assert party.play(party.guest, marker, syncplay_token=token) == 401
+    assert party.post(party.guest, "join", room="http-party", username="G", code=code)[0] == 403
+
+
+def test_a_banned_guest_is_refused_even_with_a_live_invite(party):
+    code = party.invite()
+    join = {"room": "http-party", "username": "G", "code": code}
+    party.post(party.guest, "join", **join)
+    party.post(party.host, "ban", token=party.host_token, name="G")
+    assert party.post(party.guest, "join", **join)[0] == 403
+
+
+def test_without_authentication_nobody_is_a_guest(party, app, monkeypatch):
+    from mediaforge.web import runtime_state
+    monkeypatch.setattr(runtime_state, "AUTH_ENABLED", False)
+    one, two = app.test_client(), app.test_client()
+    try:
+        status, first = party.post(one, "join", room="open-party", username="A")
+        assert status == 200 and first["snapshot"]["is_host"] is True
+        assert party.post(two, "join", room="open-party", username="B")[0] == 200
+        e1 = str(party.library / "e1.mkv")
+        assert party.post(one, "episode", token=first["token"],
+                          media={"title": "Show", "file": e1})[0] == 200
+        assert party.post(one, "transfer-host", token=first["token"], name="B")[0] == 200
+        names = [r["name"] for r in two.get("/api/syncplay/rooms").get_json()["rooms"]]
+        assert "open-party" in names
+    finally:
+        sp.close_by_name("open-party")

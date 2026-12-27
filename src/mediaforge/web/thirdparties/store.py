@@ -98,7 +98,7 @@ from .registry import (
     REGISTRY_API_VERSION, check_api_compatibility, check_app_compatibility,
     module_entries,
 )
-from .signing import verify_module
+from .signing import _excluded, verify_module
 from ...logger import get_logger
 
 logger = get_logger(__name__)
@@ -616,6 +616,11 @@ def install_requirements(module_id: str) -> dict:
             break
     if entry is None:
         return {"ok": False, "error": f"unknown module '{module_id}'"}
+    # The same gate as install(). Another repository can call its modules
+    # "official"; install() finds out by the package's signature, but there is no
+    # package yet and nobody signs this list.
+    if entry["blocked_by_trust"] or (entry["store_url"] != store_url() and not allow_unverified()):
+        return {"ok": False, "error": "unverified modules are not allowed on this install"}
 
     missing = missing_requirements(entry)
     if not missing:
@@ -851,6 +856,13 @@ def _safe_extract(data: bytes, folder: str, target_root: Path,
     # Extracting into target_root (not into staged) because every member is
     # already prefixed with the folder name, which the loop above enforced.
     zf.extractall(target_root, members=members)
+    # Whatever the signature does not cover has to go: Python would run a planted
+    # __pycache__/*.pyc instead of the signed source. Dropped rather than refused,
+    # because several official packages ship one by accident, and judged by the
+    # name on disk, because Windows strips trailing dots from the archive's.
+    for path in list(staged.rglob("*")):
+        if path.is_file() and _excluded(path.relative_to(staged)):
+            path.unlink()
     return staged
 
 

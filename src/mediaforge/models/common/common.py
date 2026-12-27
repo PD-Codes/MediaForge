@@ -155,10 +155,20 @@ def _effective_provider(episode):
     return getattr(episode, "selected_provider", None)
 
 
-def _download_via_hoster(episode, cancel_event=None) -> bool:
-    """Run a hoster's own downloader when the shared pipeline cannot fetch it.
+def _needs_own_downloader(episode) -> bool:
+    """True for a hoster yt-dlp/ffmpeg cannot fetch from (see _download_via_hoster)."""
+    provider = re.sub(r"\s+(HD|HQ)$", "", str(_effective_provider(episode) or ""),
+                      flags=re.IGNORECASE).strip().lower()
+    return provider == "veev"
 
-    Returns True when the file was downloaded here and download() must stop.
+
+def _download_via_hoster(episode, output_path, cancel_event=None, label="") -> bool:
+    """Fetch the raw stream with a hoster's own downloader when yt-dlp cannot.
+
+    Returns True when the stream was written to *output_path*, False when the
+    hoster has no downloader of its own and yt-dlp has to fetch it.
+    *output_path* is always one of download()'s temp files, never the library
+    file: the downloader truncates its target first and deletes it on failure.
 
     Currently only VeeV: its CDN validates the browser TLS fingerprint, so
     yt-dlp/ffmpeg get rejected and a curl_cffi + Playwright path is needed.
@@ -168,9 +178,7 @@ def _download_via_hoster(episode, cancel_event=None) -> bool:
     module gets it for free instead of re-implementing the branch in its own
     download().
     """
-    provider = re.sub(r"\s+(HD|HQ)$", "", str(_effective_provider(episode) or ""),
-                      flags=re.IGNORECASE).strip().lower()
-    if provider != "veev":
+    if not _needs_own_downloader(episode):
         return False
 
     try:
@@ -178,9 +186,7 @@ def _download_via_hoster(episode, cancel_event=None) -> bool:
     except ImportError:
         from mediaforge.extractors.provider.veev import download_from_veev
 
-    label = os.path.splitext(episode._file_name)[0] if episode._file_name else ""
-    os.makedirs(episode._folder_path, exist_ok=True)
-    download_from_veev(episode.provider_url, episode._episode_path,
+    download_from_veev(episode.provider_url, output_path,
                        cancel_event=cancel_event, label=label)
     return True
 
@@ -707,6 +713,29 @@ def get_ffmpeg_progress():
         return dict(_ffmpeg_progress)
 
 
+@contextlib.contextmanager
+def download_progress():
+    """Progress of a download that neither yt-dlp nor ffmpeg runs. Yields
+    ``update(done, total)``; the queue and its watchdog read the result."""
+    global _ffmpeg_active_count
+
+    def update(done, total):
+        with _ffmpeg_progress_lock:
+            _ffmpeg_progress["percent"] = min(100.0, 100.0 * done / total) if total else 0.0
+
+    idle = dict(percent=0.0, time="", speed="", bandwidth="", downloaded_mb=0.0, total_mb=0.0, eta_sec=0)
+    with _ffmpeg_progress_lock:
+        _ffmpeg_active_count += 1
+        _ffmpeg_progress.update(idle, active=True, phase="download")
+    try:
+        yield update
+    finally:
+        with _ffmpeg_progress_lock:
+            _ffmpeg_active_count -= 1
+            _ffmpeg_progress.update(idle, active=_ffmpeg_active_count > 0,
+                                    phase="" if _ffmpeg_active_count == 0 else "download")
+
+
 def _parse_ffmpeg_time(time_str):
     """Parse ffmpeg time string (HH:MM:SS.xx) to seconds."""
     try:
@@ -750,7 +779,9 @@ def print_episode_summary(title, ep_url, success):
         if f:
             ep_id = f"Film {f.group(1)}"
         else:
-            ep_id = ep_url.split("/")[-1] or ep_url
+            chapter = re.search(r"#.*\bn=([\d.]+)", ep_url)
+            ep_id = (f"Kapitel {chapter.group(1)}" if chapter
+                     else ep_url.split("/")[-1] or ep_url)
 
     if isinstance(success, str):
         status = success
@@ -1741,9 +1772,9 @@ def download(self, cancel_event=None):
 
     Used directly by AniworldEpisode, SerienstreamEpisode, FilmPalastEpisode
     and MegakinoEpisode/MegakinoMovie (all assigned as
-    ``download = episode_download``). VeeV is handled here as well, routed to
-    extractors.provider.veev because its CDN validates the browser TLS
-    fingerprint -- see _download_via_hoster().
+    ``download = episode_download``). VeeV only differs in how the raw stream
+    is fetched, because its CDN validates the browser TLS fingerprint -- see
+    _download_via_hoster().
     HanimeEpisode does NOT use this -- it has its own single-stream
     download() with no language/provider selection to reconcile.
     """
@@ -1753,9 +1784,6 @@ def download(self, cancel_event=None):
     # instead of the DependencyManager construction + winget attempt it used
     # to run for every single one.
     ensure_ffmpeg()
-
-    if _download_via_hoster(self, cancel_event=cancel_event):
-        return True
 
     # Flipped once every stream this job needs is on disk. From that point on
     # a failure is a local one (ffmpeg, upscale, subtitle mux, move) and is
@@ -1805,6 +1833,15 @@ def download(self, cancel_event=None):
             if not _stream_url_memo:
                 _stream_url_memo.append(self.stream_url)
             return _stream_url_memo[0]
+
+        def _fetch_stream(raw_path, label, audio_lang=None):
+            if _download_via_hoster(self, raw_path, cancel_event=cancel_event, label=label):
+                return
+            _run_ytdlp_download(
+                _stream_url(), raw_path, headers=headers, label=label,
+                cancel_event=cancel_event, impersonate=_impersonate,
+                audio_lang=audio_lang, want_subtitles=_want_hoster_subs,
+            )
 
         input_kwargs = {
             "reconnect": 1,
@@ -1872,7 +1909,10 @@ def download(self, cancel_event=None):
             }
             # Enumerates the source's formats without fetching payload, so a
             # "not better" answer costs one request instead of a full download.
-            candidate_q = probe_remote_quality(_stream_url(), headers)
+            # A hoster with its own downloader rejects the probe as well, so its
+            # quality stays unknown -- which keeps the file on disk.
+            candidate_q = (None if _needs_own_downloader(self)
+                           else probe_remote_quality(_stream_url(), headers))
             better, reason = is_better_quality(existing_q, candidate_q)
 
             # INFO, not DEBUG: this decides whether a multi-GB re-download
@@ -1935,11 +1975,7 @@ def download(self, cancel_event=None):
             logger.debug("[DOWNLOADING] full stream via yt-dlp (concurrent HLS)")
 
             # 1. Fast HLS download with yt-dlp (parallel segments)
-            _run_ytdlp_download(
-                _stream_url(), raw_full, headers=headers, label=ep_label,
-                cancel_event=cancel_event, impersonate=_impersonate,
-                audio_lang=audio_code, want_subtitles=_want_hoster_subs,
-            )
+            _fetch_stream(raw_full, ep_label, audio_lang=audio_code)
             # The stream is on disk -- everything below this line is local work.
             _downloads_done = True
             if _want_subs:
@@ -2005,12 +2041,7 @@ def download(self, cancel_event=None):
         def _dl_audio(cancel_event=None, process_ref=None):
             logger.debug("[DOWNLOADING] audio stream via yt-dlp (concurrent HLS)")
             # 1. Download full HLS stream with yt-dlp (fast parallel segments)
-            _run_ytdlp_download(
-                _stream_url(), raw_audio, headers=headers,
-                label=ep_label + " [A]", cancel_event=cancel_event,
-                impersonate=_impersonate, audio_lang=audio_code,
-                want_subtitles=_want_hoster_subs,
-            )
+            _fetch_stream(raw_audio, ep_label + " [A]", audio_lang=audio_code)
             if _want_subs:
                 _found = _gather_subtitles(
                     self, raw_audio, headers, want_hoster=_want_hoster_subs
@@ -2039,11 +2070,7 @@ def download(self, cancel_event=None):
         def _dl_video(cancel_event=None, process_ref=None):
             logger.debug("[DOWNLOADING] video stream via yt-dlp (concurrent HLS)")
             # 1. Download full HLS stream with yt-dlp (fast parallel segments)
-            _run_ytdlp_download(
-                _stream_url(), raw_video, headers=headers,
-                label=ep_label + " [V]", cancel_event=cancel_event,
-                impersonate=_impersonate, want_subtitles=_want_hoster_subs,
-            )
+            _fetch_stream(raw_video, ep_label + " [V]")
             if _want_subs:
                 _found = _gather_subtitles(
                     self, raw_video, headers, want_hoster=_want_hoster_subs

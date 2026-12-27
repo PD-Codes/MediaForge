@@ -209,6 +209,8 @@ USER_UI_PREF_KEYS = {
     "reader_face": lambda v: v in ("serif", "sans", "original"),
     "reader_lead": lambda v: v in ("1.4", "1.65", "1.95"),
     "reader_width": lambda v: v in ("34", "44", "62"),
+    "reader_pages": lambda v: v in ("one", "two"),
+    "reader_pdf_dark": lambda v: v in ("0", "1"),
     # Which home page layout THIS account sees. "" means "follow the instance
     # default" (Settings -> Start Page, new_home_enabled), "1"/"0" overrule it.
     #
@@ -247,9 +249,13 @@ USER_UI_PREF_KEYS = {
     # Which media-server user this account is. "" = none, and the Continue
     # watching row keeps using MediaForge's own playback positions.
     # NOT validated against the server here (db.py must not do network I/O) --
-    # web/mediaplayer.py's resolve_user() is the gate that matters; this only
-    # keeps junk out of the table and out of window._USER_PREFS.
+    # web/mediaplayer.py's linked_user() and resolve_user() are the gates that
+    # matter; this only keeps junk out of the table and window._USER_PREFS.
     "mediaplayer_user": lambda v: v == "" or bool(_MEDIAPLAYER_USER_RE.match(v)),
+    # The media-server id an admin approved for this account. The choice above
+    # is inactive until both match -- see mediaplayer.linked_user().
+    # PROTECTED (see below): written only by the admin user endpoints.
+    "mediaplayer_user_ok": lambda v: v == "" or bool(_MEDIAPLAYER_USER_RE.match(v)),
     # The setup checklist on a fresh install: "1" once the user dismissed it.
     "home_onboarding_done": lambda v: v in ("", "0", "1"),
     # Home modes (#8): the active preset id, plus the presets themselves as a
@@ -312,9 +318,10 @@ USER_UI_PREF_KEYS = {
 # Keys that /api/user/preferences must refuse even though they live in the
 # same table. A kids mode a client can switch off with one PUT to the
 # generic preferences endpoint is decoration, not a restriction -- these are
-# writable only through the endpoint that also checks the PIN
-# (routes/home_extras.py's /api/home/mode), which passes allow_protected=True.
-PROTECTED_UI_PREF_KEYS = frozenset({"home_max_fsk"})
+# writable only through the endpoints that do the matching check (the PIN in
+# routes/home_extras.py's /api/home/mode, the admin role in auth.py), which
+# pass allow_protected=True.
+PROTECTED_UI_PREF_KEYS = frozenset({"home_max_fsk", "mediaplayer_user_ok"})
 
 
 def register_ui_pref_key(key: str, validator=None) -> None:
@@ -379,8 +386,8 @@ def set_user_ui_prefs(user_id: int, prefs: dict,
 
     *allow_protected* opens up PROTECTED_UI_PREF_KEYS. It defaults to False so
     the generic /api/user/preferences endpoint cannot write them by accident;
-    only the endpoints that perform the matching check (the kids-mode PIN)
-    pass True.
+    only the endpoints that perform the matching check (the kids-mode PIN, the
+    admin role) pass True.
     """
     if user_id is None:
         return False, "No user in session"

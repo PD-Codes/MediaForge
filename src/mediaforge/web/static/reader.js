@@ -11,9 +11,12 @@
 //   EPUB         -> epub.js, paginated or scrolled, reflows to the viewport
 //   COMIC        -> CBZ/CBR/CBT/CB7/CBA, one image per page, served by the
 //                   server out of the archive and turned like a printed book
-// MOBI/AZW3 are recognised but cannot be rendered in a browser; they are
-// offered as a download until the server-side conversion exists, and the
-// reader says so rather than opening an empty frame.
+//                   (or scrolled as one strip); ext "online" reads a chapter
+//                   the same way that is not on disk, its URL being the path
+// MOBI/AZW3 are converted to EPUB by the server first.
+//
+// Finding text and marking it on the page is in reader_text.js, highlights,
+// notes and the popup in reader_notes.js; both are loaded before this file.
 //
 // Reading position is per account and keyed by the BOOK, not by the file, so
 // starting a novel as EPUB and continuing in the PDF keeps your place.
@@ -45,9 +48,11 @@
   var _lastSaved = null;        // {body, done} of the last position sent (see savePosition)
   var _pdf = null;              // pdf.js document
   var _pdfPage = 1;
-  var _pdfScale = 1.1;
-  var _pdfRendering = {};       // page -> {task, cancelled} while it is being painted
-  var _pdfPainted = {};         // page -> canvas, for every canvas that holds a bitmap
+  var _pdfScale = 1;            // CSS pixels per PDF point
+  var _pdfZoom = "";            // "width" | "page" | percent of the printed size
+  var _pdfFirst = null;         // [width, height] of page 1 in points
+  var _pdfRendering = {};       // page -> {task, canvas, cancelled} while it is being painted
+  var _pdfPainted = {};         // page -> {canvas, scale}, for every canvas that holds a bitmap
   var _book = null;             // epub.js Book
   var _rendition = null;
   var _epubLocation = "";
@@ -56,11 +61,19 @@
   var _comicPath = "";          // absolute path of the archive, for the API
   var _comicPages = [];         // page names, as the archive lists them
   var _comicCount = 0;
-  var _comicPage = 0;           // 0-based index of the LEFT page on screen
+  var _comicPage = 0;           // 0-based index of the (lower) page on screen
   var _comicPreload = {};       // index -> detached Image, warming the cache
   // Display only -- the reading position never lives here, it lives in the
   // reading API like every other format's.
-  var _comicPrefs = { spread: false, cover: "alone", fit: "height", zoom: "100" };
+  var _comicPrefs = { mode: "single", cover: "alone", fit: "height", zoom: "100", dir: "auto" };
+  var _comicRtl = false;        // what the file or its location says, for dir "auto"
+  var _comicStrip = false;      // the file says it is a strip
+  var _comicPick = "";          // layout picked by hand while reading strip files
+  var _path = "";
+  var _online = false;          // pages come from /api/reading-source, not from a file
+  var _onlineNear = {};         // {next, prev} as the pages answer named them
+  var _chapters = [];           // [{path, ext, title, key}] in reading order, from the shelf
+  var _entered = "";            // "next" | "prev" when the reader moved here by itself
 
   function $id(id) { return document.getElementById(id); }
   function esc(s) { return (window.mfEscape || String)(s == null ? "" : s); }
@@ -74,7 +87,9 @@
     reader_flow: "paginated",
     reader_face: "serif",        // serif | sans | original (the book's own)
     reader_lead: "1.65",         // line height
-    reader_width: "44"           // reading measure, rem
+    reader_width: "44",          // reading measure, rem
+    reader_pages: "",            // one | two, "" = whatever the window has room for
+    reader_pdf_dark: "0"
   };
 
   var FACE_STACKS = {
@@ -95,6 +110,7 @@
       _prefs[key] = value || PREF_DEFAULTS[key];
     });
     loadComicPrefs();
+    loadPdfZoom();
   }
 
   function savePref(key, value) {
@@ -165,6 +181,7 @@
   function startSaveTimer() {
     stopSaveTimer();
     _saveTimer = setInterval(savePosition, SAVE_INTERVAL);
+    syncSeek();
   }
   function stopSaveTimer() {
     if (_saveTimer) { clearInterval(_saveTimer); _saveTimer = null; }
@@ -189,6 +206,7 @@
       // yet -- both are moments where the reader is looking AT the controls.
       var sheet = $id("readerSheet"), toc = $id("readerToc"), status = $id("readerStatus");
       if ((sheet && !sheet.hidden) || (toc && !toc.hidden) || (status && !status.hidden)) return;
+      if (_seeking || window.MFReaderNotes.isOpen()) return;
       var s2 = $id("readerShell");
       if (s2 && _open) s2.classList.add("is-idle");
     }, IDLE_MS);
@@ -257,6 +275,11 @@
       // a page sideways and hide the text under it.
       "img, svg, video, table { max-width: 100% !important; height: auto !important; }"
     ];
+    // epub.js caps the height of pictures as well, but only after it has worked
+    // out which page to show; a cap that comes that late moves the text on.
+    if (_prefs.reader_flow !== "scrolled") {
+      rules.push("img, svg { max-height: calc((100vh - 40px) * .95) !important; }");
+    }
     if (stack) {
       rules.push("body, " + TEXT_SELECTOR + ", h1, h2, h3, h4, h5, h6 { " +
                  "font-family: " + stack + " !important; }");
@@ -306,19 +329,70 @@
     Array.prototype.forEach.call(contents, injectStyles);
   }
 
+  // Two pages need this much width, and this much to be chosen without asking.
+  var TWO_PAGES_MIN_W = 700;
+  var TWO_PAGES_AUTO_W = 960;
+  var _twoPages = false;
+
   function applyLayout() {
     var shell = $id("readerShell");
-    if (shell) shell.style.setProperty("--mfr-measure", _prefs.reader_width + "rem");
+    var width = $id("readerStage").clientWidth;
+    var asked = _prefs.reader_pages;
+    _twoPages = _kind === "epub" && _prefs.reader_flow !== "scrolled" &&
+      (asked ? asked === "two" && width >= TWO_PAGES_MIN_W
+             : width >= TWO_PAGES_AUTO_W && window.innerWidth > window.innerHeight);
+    shell.style.setProperty("--mfr-measure", _prefs.reader_width + "rem");
+    shell.classList.toggle("is-two", _twoPages);
+  }
+
+  // The place that size, face, page and window changes keep on screen. Each of
+  // them starts the page somewhere else, always a little earlier; were the
+  // start of the page the place to keep, a few changes in a row would walk
+  // backwards through the book. So it only moves when the reader does.
+  var _anchor = "";
+  var _anchorHeld = false;
+
+  /** Show a place because the reader wants to be there. */
+  function showEpub(target) {
+    _anchorHeld = false;
+    _anchor = target;
+    return _rendition.display(target);
+  }
+
+  function keepEpubPlace() {
+    if (_anchor) _rendition.display(_anchor).catch(function () {});
+  }
+
+  /** Fit the book to the room it has now, at the same place in the text. */
+  function layoutEpub() {
+    applyLayout();
+    if (!_rendition || !_saveTimer) return;
+    _anchorHeld = true;
+    _rendition.spread(_twoPages ? "always" : "none");
+    _rendition.resize();
+    keepEpubPlace();
+  }
+
+  function restyleEpub() {
+    if (!_rendition) return;
+    _anchorHeld = true;
+    applyEpubStyles();
+    // epub.js does not notice that the text needs more pages now, and the end of
+    // the chapter would be out of reach.
+    _rendition.views().forEach(function (view) { view.expand(); });
+    keepEpubPlace();
+    window.MFReaderNotes.draw();
   }
 
   var _chapterLabel = "";
 
   function updateProgressUi() {
-    var bar = $id("readerProgressFill");
     var label = $id("readerProgressLabel");
     var chapter = $id("readerChapter");
     var pct = Math.max(0, Math.min(100, Math.round(_percent)));
-    if (bar) bar.style.width = pct + "%";
+    syncSeek();
+    // Back on the page that was left, or the jump never left it.
+    if (_back && currentLocation() === _back.location) forgetPlace();
     if (label) {
       if (_kind === "pdf" && _pdf) label.textContent = _pdfPage + " / " + _pdf.numPages;
       else if (_kind === "comic" && _comicCount) label.textContent = comicPageLabel();
@@ -347,28 +421,43 @@
   // halfway through, or crashed the tab. The margin keeps a page that was just
   // scrolled past from being painted again right away.
   var PDF_KEEP_EXTRA = 2;
+  // The same limit for a single page, which zooming would run into: beyond this
+  // a page is painted smaller than its box, a little soft instead of blank.
+  var PDF_MAX_PIXELS = 10e6;
+
+  function pdfBox(num) { return $id("readerPdf").querySelector('[data-page="' + num + '"]'); }
 
   function renderPdfPage(num) {
     if (!_pdf || num < 1 || num > _pdf.numPages) return;
-    var host = $id("readerPdf");
-    var canvas = host.querySelector('[data-page="' + num + '"]');
-    if (!canvas || canvas.getAttribute("data-rendered") === "1" || _pdfRendering[num]) return;
+    var box = pdfBox(num);
+    var painted = _pdfPainted[num];
+    if (!box || (painted && painted.scale === _pdfScale) || _pdfRendering[num]) return;
     // One job per page, cancellable at any point (cancelPdfRender): before
     // getPage() answers nothing gets painted at all, after it the RenderTask
     // is cancelled and pdf.js lets go of the canvas at once.
-    var job = { task: null, cancelled: false };
+    var job = { task: null, canvas: null, cancelled: false };
+    var scale = _pdfScale;
     _pdfRendering[num] = job;
     _pdf.getPage(num).then(function (page) {
       if (job.cancelled) return;
-      var viewport = page.getViewport({ scale: _pdfScale * (window.devicePixelRatio || 1) });
+      var size = page.getViewport({ scale: 1 });
+      sizePdfBox(num, box, size);
+      var pixels = Math.min(scale * (window.devicePixelRatio || 1),
+                            Math.sqrt(PDF_MAX_PIXELS / (size.width * size.height)));
+      var viewport = page.getViewport({ scale: pixels });
+      // Painted beside the page and swapped in when done: until then zooming
+      // shows the old picture stretched instead of a white sheet.
+      var canvas = job.canvas = document.createElement("canvas");
       canvas.width = viewport.width;
       canvas.height = viewport.height;
-      _pdfPainted[num] = canvas;
-      // Leave the CSS box alone: it was sized once from page 1 so the document
-      // has a stable height. Only the backing store follows the pixel ratio.
       job.task = page.render({ canvasContext: canvas.getContext("2d"), viewport: viewport });
-      return job.task.promise.then(function () {
-        if (!job.cancelled) canvas.setAttribute("data-rendered", "1");
+      return Promise.all([job.task.promise, renderPdfText(num, box, page)]).then(function () {
+        if (job.cancelled) return;
+        job.canvas = null;
+        var old = _pdfPainted[num];
+        _pdfPainted[num] = { canvas: canvas, scale: scale };
+        box.insertBefore(canvas, box.firstChild);
+        if (old) freeCanvas(old.canvas);
         // The pixels are on the canvas; what pdf.js kept to draw them (the
         // operator list, decoded images) is only needed for the next paint.
         try { page.cleanup(); } catch (e) { /* nothing to free */ }
@@ -381,37 +470,66 @@
     });
   }
 
+  // Selectable text over the picture. It scales with --scale-factor alone, so
+  // it is built once per page and survives zooming.
+  function renderPdfText(num, box, page) {
+    if (box.querySelector(".mfr-pdf-text")) return Promise.resolve();
+    var layer = document.createElement("div");
+    layer.className = "mfr-pdf-text";
+    box.appendChild(layer);
+    return page.getTextContent().then(function (content) {
+      if (!layer.isConnected) return;
+      return window.pdfjsLib.renderTextLayer({
+        textContentSource: content, container: layer, viewport: page.getViewport({ scale: _pdfScale })
+      }).promise.then(function () {
+        layer.setAttribute("data-ready", "1");
+        showPdfHit();
+      });
+    }).catch(function () { /* the picture is still readable */ });
+  }
+
+  // Zero size frees the bitmap at once; iOS Safari only lets go of it this way.
+  function freeCanvas(canvas) {
+    canvas.width = 0;
+    canvas.height = 0;
+    canvas.remove();
+  }
+
   function cancelPdfRender(num) {
     var job = _pdfRendering[num];
     if (!job) return;
     job.cancelled = true;
     if (job.task) { try { job.task.cancel(); } catch (e) { /* already settled */ } }
+    if (job.canvas) freeCanvas(job.canvas);
     delete _pdfRendering[num];
   }
 
-  // Zero size frees the bitmap at once (iOS Safari only lets go of it this
-  // way); the CSS size from sizePdfPlaceholders keeps the page box where it
-  // was, and the missing marker makes the page paint again when it returns.
+  // The box keeps the page's place; without its bitmap it is painted again
+  // when it comes back.
   function releasePdfCanvas(num) {
-    var canvas = _pdfPainted[num];
-    if (!canvas) return;
-    canvas.width = 0;
-    canvas.height = 0;
-    canvas.removeAttribute("data-rendered");
+    var painted = _pdfPainted[num];
+    if (!painted) return;
+    var layer = painted.canvas.parentNode && painted.canvas.parentNode.querySelector(".mfr-pdf-text");
+    if (layer) layer.remove();
+    freeCanvas(painted.canvas);
     delete _pdfPainted[num];
   }
 
   function renderPdfWindow() {
-    var keepFrom = _pdfPage - PDF_RENDER_AHEAD - PDF_KEEP_EXTRA;
-    var keepTo = _pdfPage + PDF_RENDER_AHEAD + PDF_KEEP_EXTRA;
+    if (!_pdf || !_pdfFirst) return;
+    // Zoomed in, a neighbor is further away and heavier; zoomed out, more
+    // pages are on screen than the usual two around the current one.
+    var seen = $id("readerPdf").clientHeight / (_pdfFirst[1] * _pdfScale);
+    var ahead = seen < 0.6 ? 1 : Math.max(PDF_RENDER_AHEAD, Math.ceil(seen / 2) + 1);
+    var keep = ahead + (seen < 0.6 ? 1 : PDF_KEEP_EXTRA);
     // Out of range first: a fast scroll also stops paints nobody will see.
     Object.keys(_pdfRendering).forEach(function (key) {
-      if (+key < keepFrom || +key > keepTo) cancelPdfRender(key);
+      if (Math.abs(key - _pdfPage) > keep) cancelPdfRender(key);
     });
     Object.keys(_pdfPainted).forEach(function (key) {
-      if (+key < keepFrom || +key > keepTo) releasePdfCanvas(key);
+      if (Math.abs(key - _pdfPage) > keep) releasePdfCanvas(key);
     });
-    for (var n = _pdfPage - PDF_RENDER_AHEAD; n <= _pdfPage + PDF_RENDER_AHEAD; n++) renderPdfPage(n);
+    for (var n = _pdfPage - ahead; n <= _pdfPage + ahead; n++) renderPdfPage(n);
   }
 
   // Scrolling programmatically fires the same scroll event a reader's own
@@ -423,33 +541,168 @@
   function pdfGoTo(num, smooth) {
     if (!_pdf) return;
     num = Math.max(1, Math.min(_pdf.numPages, num));
+    var near = Math.abs(num - _pdfPage) <= 1;
     _pdfPage = num;
     _percent = (num / _pdf.numPages) * 100;
-    var canvas = $id("readerPdf").querySelector('[data-page="' + num + '"]');
-    if (canvas) {
-      _suppressScroll = Date.now() + 700;
-      canvas.scrollIntoView({ behavior: smooth === false ? "auto" : "smooth", block: "start" });
+    var box = pdfBox(num);
+    if (box) {
+      var still = smooth === false || !near ||
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      _suppressScroll = Date.now() + (still ? 150 : 700);
+      $id("readerPdf").scrollTo({ top: box.offsetTop - 12, behavior: still ? "instant" : "smooth" });
     }
     renderPdfWindow();
     updateProgressUi();
   }
 
-  // Give every page box its true size from the document itself, before a
-  // single page is painted. Without it the boxes carry a placeholder height,
-  // so the scroll offset of page N is wrong, and jumping to a saved position
-  // lands somewhere else entirely -- and then the scrollbar jumps around as
-  // real pages replace the placeholders.
-  function sizePdfPlaceholders(page) {
+  // Every page box has its true size before a single page is painted, so the
+  // scroll offset of page N is right from the start. Page 1 stands in for all
+  // of them until a page with another format is loaded.
+  function sizePdfBox(num, box, size) {
+    var width = "calc(var(--scale-factor) * " + size.width + "px)";
+    if (box.style.width === width && box.getAttribute("data-h") === String(size.height)) return;
     var host = $id("readerPdf");
-    if (!host || !page) return;
-    var viewport = page.getViewport({ scale: _pdfScale });
-    var maxWidth = host.clientWidth - 24;
-    var width = Math.min(viewport.width, maxWidth);
-    var height = width * (viewport.height / viewport.width);
-    Array.prototype.forEach.call(host.querySelectorAll(".mfr-pdf-page"), function (c) {
-      c.style.width = Math.round(width) + "px";
-      c.style.height = Math.round(height) + "px";
-    });
+    var before = box.offsetHeight;
+    box.style.width = width;
+    box.style.height = "calc(var(--scale-factor) * " + size.height + "px)";
+    box.setAttribute("data-h", size.height);
+    if (num < _pdfPage && before) host.scrollTop += box.offsetHeight - before;
+  }
+
+  // ---- zoom ----
+  // Kept per browser, not per account, like the comic's: how large a page has
+  // to be is a question of the screen in front of you.
+
+  var PDF_UNIT = 96 / 72;       // CSS pixels per point at 100 %
+  var PDF_ZOOM_MIN = 40;
+  var PDF_ZOOM_MAX = 500;
+
+  function loadPdfZoom() {
+    var stored = "";
+    try { stored = localStorage.getItem("mf-pdf-zoom") || ""; } catch (e) { /* private mode */ }
+    _pdfZoom = stored === "width" || stored === "page" || parseInt(stored, 10) > 0
+      ? stored : (window.innerWidth < 900 ? "width" : "110");
+  }
+
+  function pdfPercent() { return Math.round(_pdfScale / PDF_UNIT * 100); }
+
+  function setPdfZoom(zoom, at) {
+    if (zoom !== "width" && zoom !== "page") {
+      zoom = String(Math.max(PDF_ZOOM_MIN, Math.min(PDF_ZOOM_MAX, zoom)));
+    }
+    _pdfZoom = zoom;
+    try { localStorage.setItem("mf-pdf-zoom", zoom); } catch (e) { /* private mode */ }
+    applyPdfZoom(at);
+    if (zoom === "page") pdfGoTo(_pdfPage, false);
+  }
+
+  function stepPdfZoom(delta) {
+    if (delta === "reset") { setPdfZoom(100); return; }
+    setPdfZoom(Math.round(pdfPercent() / 10) * 10 + delta);
+  }
+
+  var _pdfPaintTimer = null;
+
+  /** Bring the pages to the size _pdfZoom asks for. What is at `at` (a point in
+   *  the stage, its middle by default) stays there. */
+  function applyPdfZoom(at) {
+    var host = $id("readerPdf");
+    if (!_pdf || !_pdfFirst) return;
+    var box = pdfBox(_pdfPage);
+    var w = parseFloat((/([\d.]+)px/.exec(box.style.width) || [])[1]) || _pdfFirst[0];
+    var h = parseFloat(box.getAttribute("data-h")) || _pdfFirst[1];
+    var wide = (host.clientWidth - 24) / w;
+    var scale = _pdfZoom === "width" ? wide
+      : _pdfZoom === "page" ? Math.min(wide, (host.clientHeight - 24) / h)
+      : _pdfZoom / 100 * PDF_UNIT;
+    if (scale > 0 && scale !== _pdfScale) {
+      at = at || { x: host.clientWidth / 2, y: host.clientHeight / 2 };
+      var x = host.scrollLeft + at.x, y = host.scrollTop + at.y;
+      while (box.previousElementSibling && box.offsetTop > y) box = box.previousElementSibling;
+      while (box.nextElementSibling && box.nextElementSibling.offsetTop <= y) box = box.nextElementSibling;
+      var partX = (x - box.offsetLeft) / box.offsetWidth, partY = (y - box.offsetTop) / box.offsetHeight;
+      Object.keys(_pdfRendering).forEach(cancelPdfRender);
+      _pdfScale = scale;
+      host.style.setProperty("--scale-factor", scale);
+      _suppressScroll = Date.now() + 150;
+      host.scrollTop = box.offsetTop + partY * box.offsetHeight - at.y;
+      host.scrollLeft = box.offsetLeft + partX * box.offsetWidth - at.x;
+      // Painting waits for the end of the gesture.
+      clearTimeout(_pdfPaintTimer);
+      _pdfPaintTimer = setTimeout(renderPdfWindow, 180);
+    }
+    syncSheet();
+  }
+
+  function pointIn(host, x, y) {
+    var box = host.getBoundingClientRect();
+    return { x: x - box.left, y: y - box.top };
+  }
+
+  function onPdfWheel(ev) {
+    if (!ev.ctrlKey && !ev.metaKey) return;
+    ev.preventDefault();
+    var by = Math.exp(-Math.max(-50, Math.min(50, ev.deltaY)) / 300);
+    setPdfZoom(pdfPercent() * by, pointIn(this, ev.clientX, ev.clientY));
+  }
+
+  var _pinch = null;            // {gap, percent} while two fingers are down
+
+  function touchGap(ev) {
+    return Math.hypot(ev.touches[0].clientX - ev.touches[1].clientX,
+                      ev.touches[0].clientY - ev.touches[1].clientY);
+  }
+
+  function onPdfTouch(ev) {
+    if (ev.touches.length !== 2) { _pinch = null; return; }
+    if (ev.type === "touchstart") { _pinch = { gap: touchGap(ev), percent: pdfPercent() }; return; }
+    if (!_pinch || !_pinch.gap) return;
+    ev.preventDefault();
+    setPdfZoom(_pinch.percent * touchGap(ev) / _pinch.gap, pointIn(this,
+      (ev.touches[0].clientX + ev.touches[1].clientX) / 2,
+      (ev.touches[0].clientY + ev.touches[1].clientY) / 2));
+  }
+
+  // The pages of a PDF scroll, so nothing lies over their edges. On a touch
+  // screen a tap there still turns the page.
+  function onPdfClick(ev) {
+    if (!window.matchMedia("(pointer: coarse)").matches || !document.getSelection().isCollapsed) return;
+    var side = tapSide(pointIn(this, ev.clientX, 0).x, this.clientWidth);
+    if (side < 0) prev(); else if (side > 0) next();
+  }
+
+  // ---- text ----
+
+  // The text of one page exactly as its text layer spells it: the n-th match
+  // in here is the n-th match on the page.
+  function pdfPageText(num) {
+    return _pdf.getPage(num).then(function (page) { return page.getTextContent(); })
+      .then(function (content) {
+        return content.items.map(function (item) {
+          return item.str === undefined ? "" : item.str + (item.hasEOL ? " " : "");
+        }).join("");
+      });
+  }
+
+  var _pdfHit = null;           // {page, nth, re}: jumped to, not marked yet
+
+  function showPdfHit() {
+    var layer = _pdfHit && pdfBox(_pdfHit.page).querySelector(".mfr-pdf-text[data-ready]");
+    if (!layer) return;
+    var hit = _pdfHit;
+    _pdfHit = null;
+    var index = window.MFReaderText.indexText(layer);
+    var at = window.MFReaderText.matches(index.text, hit.re, hit.nth + 1)[hit.nth];
+    if (!at) return;
+    var range = window.MFReaderText.rangeOf(index, at[0], at[1]);
+    var host = $id("readerPdf"), stage = host.getBoundingClientRect(), where = range.getBoundingClientRect();
+    _suppressScroll = Date.now() + 150;
+    host.scrollTop += where.top - stage.top - host.clientHeight / 3;
+    if (where.left < stage.left || where.right > stage.right) {
+      host.scrollLeft += where.left - stage.left - host.clientWidth / 3;
+    }
+    var box = layer.parentNode.getBoundingClientRect();
+    window.MFReaderText.flash(layer.parentNode, range, box.left, box.top);
   }
 
   function openPdf(url, startPage, libTried) {
@@ -468,7 +721,7 @@
       return;
     }
     setStatus(esc(tr("PDF wird geladen…", "Loading PDF…")));
-    window.pdfjsLib.getDocument({ url: url }).promise.then(function (doc) {
+    window.pdfjsLib.getDocument({ url: url, isEvalSupported: false }).promise.then(function (doc) {
       // Closed, or another book opened, while the file was downloading: this
       // document must not take over the reader (it used to, and its page
       // number was then saved against the other book).
@@ -477,10 +730,10 @@
       var host = $id("readerPdf");
       var html = [];
       for (var n = 1; n <= doc.numPages; n++) {
-        // One canvas per page up front, painted on demand: the page boxes give
-        // the scrollbar its true length immediately, so a 400-page PDF does not
-        // grow under the reader's thumb while it renders.
-        html.push('<canvas class="mfr-pdf-page" data-page="' + n + '"></canvas>');
+        // One box per page up front, painted on demand: they give the scrollbar
+        // its true length immediately, so a 400-page PDF does not grow under
+        // the reader's thumb while it renders.
+        html.push('<div class="mfr-pdf-page" data-page="' + n + '"></div>');
       }
       host.innerHTML = html.join("");
       host.hidden = false;
@@ -489,7 +742,10 @@
       // before scrollIntoView is asked to find it.
       doc.getPage(1).then(function (first) {
         if (!_open || seq !== _openSeq) return;
-        sizePdfPlaceholders(first);
+        var size = first.getViewport({ scale: 1 });
+        _pdfFirst = [size.width, size.height];
+        for (var n = 1; n <= doc.numPages; n++) sizePdfBox(n, pdfBox(n), size);
+        applyPdfZoom();
         pdfGoTo(startPage || 1, false);
         host.addEventListener("scroll", onPdfScroll, { passive: true });
         startSaveTimer();
@@ -548,6 +804,10 @@
   }
 
   function comicPageUrl(index) {
+    if (_online) {
+      return "/api/reading-source/page?url=" + encodeURIComponent(_comicPath) +
+        "&n=" + encodeURIComponent(String(index));
+    }
     return comicApi("page", _comicPath, "&n=" + encodeURIComponent(String(index)));
   }
 
@@ -565,13 +825,15 @@
   }
 
   function loadComicPrefs() {
-    var stored = comicStore("spread");
+    var stored = comicStore("spread");       // "0" | "1" | "strip"
+    var dir = comicStore("dir");
     var fit = comicStore("fit");
     var wide = window.innerWidth >= COMIC_SPREAD_MIN_W && window.innerWidth > window.innerHeight;
     _comicPrefs = {
       // Nothing stored yet: a wide landscape window gets the spread the pages
       // were drawn as, a phone gets the single page it has room for.
-      spread: stored === null ? wide : stored === "1",
+      mode: stored === "strip" ? "strip"
+        : (stored === null ? wide : stored === "1") ? "double" : "single",
       cover: comicStore("cover") === "paired" ? "paired" : "alone",
       // Same idea for the fit. On a phone, filling the width and scrolling down
       // the page is how a comic is actually read; on a desktop the whole page
@@ -579,15 +841,29 @@
       fit: (fit === "width" || fit === "height" || fit === "native")
         ? fit
         : (window.innerWidth < COMIC_SPREAD_MIN_W ? "width" : "height"),
-      zoom: comicStore("zoom") || "100"
+      zoom: comicStore("zoom") || "100",
+      dir: dir === "ltr" || dir === "rtl" ? dir : "auto"
     };
   }
 
-  function comicSpreadOn() {
-    return !!_comicPrefs.spread && window.innerWidth >= COMIC_SPREAD_MIN_W;
+  /** "single" | "double" | "strip" for the file on screen. */
+  function comicMode() {
+    return _comicStrip ? (_comicPick || "strip") : _comicPrefs.mode;
   }
 
-  /** Index of the left-hand page of the spread that `index` belongs to. */
+  function comicStripOn() { return _kind === "comic" && comicMode() === "strip"; }
+
+  /** Turned right to left? A strip runs downwards and has no such direction. */
+  function comicRtl() {
+    if (_kind !== "comic" || comicStripOn()) return false;
+    return _comicPrefs.dir === "auto" ? _comicRtl : _comicPrefs.dir === "rtl";
+  }
+
+  function comicSpreadOn() {
+    return comicMode() === "double" && window.innerWidth >= COMIC_SPREAD_MIN_W;
+  }
+
+  /** Index of the lower page of the spread that `index` belongs to. */
   function comicSpreadStart(index) {
     if (!comicSpreadOn()) return index;
     if (_comicPrefs.cover === "alone") {
@@ -616,6 +892,13 @@
 
   // ---- lazy loading ----
 
+  // Aborts a request still running: slow pages nobody waits for any more would
+  // otherwise hold the browser's few connections and stall the page on screen.
+  function dropPreload(key) {
+    _comicPreload[key].src = "";
+    delete _comicPreload[key];
+  }
+
   function preloadComic(from) {
     var i;
     for (i = from; i < from + COMIC_PRELOAD && i < _comicCount; i++) {
@@ -632,19 +915,20 @@
     var keepTo = from + COMIC_PRELOAD;
     Object.keys(_comicPreload).forEach(function (key) {
       var n = parseInt(key, 10);
-      if (n < keepFrom || n > keepTo) delete _comicPreload[key];
+      if (n < keepFrom || n > keepTo) dropPreload(key);
     });
   }
 
   // ---- layout ----
-  // Sized in JS rather than in CSS, for the same reason sizePdfPlaceholders()
-  // is: the answer depends on the page's own aspect ratio, which only the
+  // Sized in JS rather than in CSS, unlike the PDF's page boxes: the
+  // answer depends on the page's own aspect ratio, which only the
   // browser knows and only once the image has arrived. Every img calls back in
   // here on load, so a page that lands late still lands correctly.
 
   function layoutComic() {
     var host = $id("readerComic");
     if (!host || host.hidden) return;
+    if (comicStripOn()) { sizeStrip(); loadStripPages(); return; }
     var imgs = host.querySelectorAll(".mfr-comic-img");
     if (!imgs.length) return;
     var zoom = Math.max(0.25, (parseInt(_comicPrefs.zoom, 10) || 100) / 100);
@@ -678,12 +962,18 @@
     });
   }
 
-  var _comicResizeTimer = null;
-  function onComicResize() {
-    if (_kind !== "comic") return;
-    if (_comicResizeTimer) clearTimeout(_comicResizeTimer);
-    _comicResizeTimer = setTimeout(function () {
-      _comicResizeTimer = null;
+  var _resizeTimer = null;
+  /** The stage got another size: the window did, or the side panel moved it. */
+  function onResize() {
+    if (!_open) return;
+    _anchorHeld = true;
+    if (_resizeTimer) clearTimeout(_resizeTimer);
+    _resizeTimer = setTimeout(function () {
+      _resizeTimer = null;
+      if (_kind === "epub") { layoutEpub(); applyModeVisibility(); syncSheet(); return; }
+      if (_kind === "pdf") { applyPdfZoom(); return; }
+      // Laid out in place: going to the page would jump back to its top.
+      if (comicStripOn()) { layoutComic(); return; }
       // Turning a phone can switch the spread on or off, and that changes WHICH
       // pages are on screen -- so this goes through comicGoTo rather than
       // renderComic: the page count on the footer has to follow the change.
@@ -697,18 +987,176 @@
   function onComicImgLoad() {
     this.classList.remove("is-broken");
     this.classList.add("is-ready");
+    this.alt = "";
     layoutComic();
+    comicToSide();
   }
   function onComicImgError() {
     this.classList.remove("is-ready");
     this.classList.add("is-broken");
+    this.alt = comicBrokenText(parseInt(this.getAttribute("data-page"), 10));
+  }
+  function comicBrokenText(n) {
+    return tr("Seite " + (n + 1) + " konnte nicht geladen werden.",
+              "Page " + (n + 1) + " could not be loaded.");
+  }
+
+  /** A page wider than the screen starts at the side it is read from. */
+  function comicToSide() {
+    var host = $id("readerComic");
+    if (host) host.scrollLeft = comicRtl() ? host.scrollWidth : 0;
+  }
+
+  // ---- strip: every page below the last, in one scroll area ----
+  // Each page is a box that keeps its height while its image comes and goes, so
+  // only the pages around the viewport are ever loaded.
+
+  var STRIP_MAX_W = 800;
+  var _stripRatio = [];         // page -> height / width, once it has loaded
+  var _stripGuess = 1.4;        // for the others: the ratio of the first one loaded
+  var _stripFrame = 0;
+  var _stripGoal = -1;          // page gone to; holds until the reader scrolls
+  var _stripTop = 0;            // where that put the scroll area
+
+  function stripEl() {
+    var host = $id("readerComic");
+    return host && host.querySelector(".mfr-comic-strip");
+  }
+
+  // The pages above the goal still change their height while they load, and a
+  // short last page never reaches the top: until somebody scrolls, the page
+  // asked for is the page on screen.
+  function stripGoal(host) {
+    if (_stripGoal >= 0 && Math.abs(host.scrollTop - _stripTop) > 1) _stripGoal = -1;
+    return _stripGoal;
+  }
+
+  /** Index of the page at the top edge of the viewport. */
+  function stripTopPage(host, strip) {
+    var boxes = strip.children;
+    for (var i = 0; i < boxes.length; i++) {
+      if (boxes[i].offsetTop + boxes[i].offsetHeight > host.scrollTop + 2) return i;
+    }
+    return boxes.length - 1;
+  }
+
+  function renderStrip() {
+    var host = $id("readerComic");
+    if (!host || !_comicCount) return;
+    var strip = stripEl();
+    _stripGoal = -1;
+    if (!strip) {
+      host.innerHTML = "";
+      _stripRatio = [];
+      strip = document.createElement("div");
+      strip.className = "mfr-comic-strip";
+      for (var i = 0; i < _comicCount; i++) {
+        var box = document.createElement("div");
+        box.className = "mfr-strip-page";
+        strip.appendChild(box);
+      }
+      host.appendChild(strip);
+      sizeStrip();
+    }
+    host.scrollTop = strip.children[_comicPage].offsetTop;
+    _stripGoal = _comicPage;
+    _stripTop = host.scrollTop;
+    loadStripPages();
+  }
+
+  /** Size every box and keep what is at the top of the viewport there. */
+  function sizeStrip() {
+    var host = $id("readerComic");
+    var strip = stripEl();
+    if (!strip) return;
+    var goal = stripGoal(host);
+    var top = strip.children[goal >= 0 ? goal : stripTopPage(host, strip)];
+    var into = goal < 0 && top.offsetHeight ? (host.scrollTop - top.offsetTop) / top.offsetHeight : 0;
+    var zoom = Math.max(0.25, (parseInt(_comicPrefs.zoom, 10) || 100) / 100);
+    var width = Math.round(Math.min(host.clientWidth, STRIP_MAX_W) * zoom);
+    Array.prototype.forEach.call(strip.children, function (box, n) {
+      box.style.width = width + "px";
+      box.style.height = Math.round(width * (_stripRatio[n] || _stripGuess)) + "px";
+    });
+    var want = top.offsetTop + into * top.offsetHeight;
+    // Only when it moved: writing scrollTop stops a running touch scroll.
+    if (Math.abs(want - host.scrollTop) > 1) host.scrollTop = want;
+    _stripTop = host.scrollTop;
+  }
+
+  function loadStripPages() {
+    var host = $id("readerComic");
+    var strip = stripEl();
+    if (!strip) return;
+    var view = host.clientHeight;
+    Array.prototype.forEach.call(strip.children, function (box, n) {
+      var away = Math.max(host.scrollTop - box.offsetTop - box.offsetHeight,
+                          box.offsetTop - host.scrollTop - view);
+      if (away < view * 1.5) {
+        if (!box.firstChild) loadStripPage(box, n);
+      } else if (away > view * 6 && box.firstChild) {
+        box.firstChild.removeAttribute("src");   // aborts a request still running
+        box.innerHTML = "";
+      }
+    });
+  }
+
+  function loadStripPage(box, n) {
+    var img = document.createElement("img");
+    img.alt = "";
+    img.decoding = "async";
+    img.addEventListener("load", function () {
+      if (!box.isConnected || img.parentNode !== box || !img.naturalWidth) return;
+      var ratio = img.naturalHeight / img.naturalWidth;
+      if (!_stripRatio.length) _stripGuess = ratio;
+      _stripRatio[n] = ratio;
+      sizeStrip();
+      loadStripPages();
+    });
+    img.addEventListener("error", function () {
+      box.classList.add("is-broken");
+      img.alt = comicBrokenText(n);
+    });
+    box.classList.remove("is-broken");
+    img.src = comicPageUrl(n);
+    box.appendChild(img);
+  }
+
+  function onStripScroll() {
+    if (_stripFrame || !stripEl()) return;
+    _stripFrame = requestAnimationFrame(function () {
+      _stripFrame = 0;
+      var host = $id("readerComic");
+      var strip = stripEl();
+      if (!strip || !_comicCount) return;
+      loadStripPages();
+      if (stripGoal(host) >= 0) return;
+      // The end counts as the last page even if that one is too short to ever
+      // reach the top.
+      _comicPage = host.scrollTop + host.clientHeight >= host.scrollHeight - 2
+        ? _comicCount - 1 : stripTopPage(host, strip);
+      _percent = ((_comicPage + 1) / _comicCount) * 100;
+      updateProgressUi();
+    });
+  }
+
+  /** Scroll by almost a screen; false when there is nothing left that way. */
+  function stepStrip(dir) {
+    var host = $id("readerComic");
+    var end = host.scrollHeight - host.clientHeight;
+    if (dir > 0 ? host.scrollTop >= end - 2 : host.scrollTop <= 2) return false;
+    host.scrollTop += dir * host.clientHeight * 0.9;
+    wakeChrome();
+    return true;
   }
 
   function renderComic() {
+    if (comicStripOn()) { renderStrip(); return; }
     var host = $id("readerComic");
     if (!host || !_comicCount) return;
     var view = host.querySelector(".mfr-comic-view");
     if (!view) {
+      host.innerHTML = "";       // the strip, when the layout was just switched
       view = document.createElement("div");
       view.className = "mfr-comic-view";
       host.appendChild(view);
@@ -716,6 +1164,7 @@
     _comicPage = comicSpreadStart(_comicPage);
     var span = comicSpreadSpan(_comicPage);
     view.classList.toggle("is-spread", span > 1);
+    view.classList.toggle("is-rtl", comicRtl());
     host.setAttribute("data-fit", _comicPrefs.fit);
 
     // The <img> elements are reused instead of rebuilt: a fresh element starts
@@ -751,8 +1200,8 @@
       imgs[i].src = url;
     }
     host.scrollTop = 0;
-    host.scrollLeft = 0;
     layoutComic();
+    comicToSide();
     preloadComic(_comicPage + span);
   }
 
@@ -769,14 +1218,64 @@
   }
 
   function comicNext() {
+    if (!_comicCount) { wakeChrome(); return; }
+    if (comicStripOn()) { if (!stepStrip(1)) openChapter("next"); return; }
     var span = comicSpreadSpan(_comicPage);
-    if (_comicPage + span >= _comicCount) { wakeChrome(); return; }
+    if (_comicPage + span >= _comicCount) { openChapter("next"); return; }
     comicGoTo(_comicPage + span);
   }
 
   function comicPrev() {
-    if (_comicPage <= 0) { wakeChrome(); return; }
+    if (!_comicCount) { wakeChrome(); return; }
+    if (comicStripOn()) { if (!stepStrip(-1)) openChapter("prev"); return; }
+    if (_comicPage <= 0) { openChapter("prev"); return; }
     comicGoTo(comicSpreadStart(_comicPage - 1));
+  }
+
+  // ---- next and previous chapter ----
+
+  function chapterAt(dir) {
+    if (_online) {
+      var near = _onlineNear[dir];
+      return near && near.url
+        ? { path: near.url, ext: "online", title: near.title || "", key: near.url } : null;
+    }
+    for (var i = 0; i < _chapters.length; i++) {
+      if (_chapters[i].path === _path) return _chapters[i + (dir === "next" ? 1 : -1)] || null;
+    }
+    return null;
+  }
+
+  function openChapter(dir) {
+    wakeChrome();
+    var to = chapterAt(dir);
+    if (!to) return;
+    // Read to the end, also when that was a spread, which counts as its lower page.
+    if (dir === "next") _percent = 100;
+    savePosition();
+    openBook(to.path, to.ext, to.title, to.key, _chapters, dir);
+    showNote((dir === "next" ? tr("Weiter mit: ", "Continuing with: ")
+                             : tr("Zurück zu: ", "Back to: ")) + (to.title || to.path));
+  }
+
+  // The app's toast element. showToast() itself is not loaded on every page
+  // that can open the reader.
+  var _noteTimer = null;
+  function showNote(text) {
+    var el = $id("toast");
+    if (!el) return;
+    el.textContent = text;
+    el.style.display = "";
+    el.classList.add("show");
+    clearTimeout(_noteTimer);
+    _noteTimer = setTimeout(function () { el.classList.remove("show"); }, 3000);
+  }
+
+  /** 1-based page to open at. A chapter that is entered by reading on and was
+   *  finished before starts over instead of at its last page. */
+  function startPageFrom(pos) {
+    if (_entered === "next" && pos.finished) return 1;
+    return parseInt(pos.location, 10) || 1;
   }
 
   // ---- pointer and touch ----
@@ -785,15 +1284,15 @@
   var _comicSwipeAt = 0;
 
   function onComicClick(ev) {
-    if (_kind !== "comic" || !_comicCount) return;
+    if (_kind !== "comic" || !_comicCount || comicStripOn()) return;
     // A swipe ends in a click on most touch browsers; turning the page twice
     // for one gesture is the classic version of this bug.
     if (Date.now() - _comicSwipeAt < 500) return;
     var host = $id("readerComic");
     if (!host) return;
     var rect = host.getBoundingClientRect();
-    if (ev.clientX - rect.left < rect.width / 2) comicPrev();
-    else comicNext();
+    if (ev.clientX - rect.left < rect.width / 2) goLeft();
+    else goRight();
   }
 
   function onComicTouchStart(ev) {
@@ -804,7 +1303,7 @@
   function onComicTouchEnd(ev) {
     var start = _comicTouch;
     _comicTouch = null;
-    if (!start || _kind !== "comic") return;
+    if (!start || _kind !== "comic" || comicStripOn()) return;
     var touch = ev.changedTouches && ev.changedTouches[0];
     if (!touch) return;
     var dx = touch.clientX - start.x;
@@ -814,14 +1313,26 @@
     // than asking for a second, straighter swipe.
     if (Math.abs(dx) < COMIC_SWIPE_MIN || Math.abs(dx) < Math.abs(dy) * 1.4) return;
     _comicSwipeAt = Date.now();
-    if (dx < 0) comicNext(); else comicPrev();
+    if ((dx < 0) !== comicRtl()) comicNext(); else comicPrev();
   }
 
   // ---- settings ----
 
   function setComicSpread(mode) {
-    _comicPrefs.spread = mode === "double";
-    comicSave("spread", _comicPrefs.spread ? "1" : "0");
+    if (_comicStrip) {
+      _comicPick = mode;         // about this title only, so it is not stored
+    } else {
+      _comicPrefs.mode = mode;
+      comicSave("spread", mode === "strip" ? "strip" : mode === "double" ? "1" : "0");
+    }
+    applyModeVisibility();
+    syncSheet();
+    comicGoTo(_comicPage, true);
+  }
+
+  function setComicDir(dir) {
+    _comicPrefs.dir = dir;
+    comicSave("dir", dir);
     applyModeVisibility();
     syncSheet();
     comicGoTo(_comicPage, true);
@@ -840,8 +1351,9 @@
     comicSave("fit", fit);
     syncSheet();
     var host = $id("readerComic");
-    if (host) { host.setAttribute("data-fit", fit); host.scrollTop = 0; host.scrollLeft = 0; }
+    if (host) { host.setAttribute("data-fit", fit); host.scrollTop = 0; }
     layoutComic();
+    comicToSide();
   }
 
   function setComicZoom(delta) {
@@ -862,11 +1374,17 @@
     var seq = _openSeq;
     _comicPath = path;
     setStatus('<div class="mfr-spinner"></div>' +
-              esc(tr("Comic wird geöffnet…", "Opening comic…")));
-    fetch(comicApi("pages", path, ""))
+              esc(_online ? tr("Kapitel wird geladen…", "Loading chapter…")
+                          : tr("Comic wird geöffnet…", "Opening comic…")));
+    fetch(_online ? "/api/reading-source/pages?url=" + encodeURIComponent(path)
+                  : comicApi("pages", path, ""))
       .then(function (r) { return r.json(); })
       .then(function (res) {
         if (!_open || _kind !== "comic" || seq !== _openSeq) return;
+        if (_online && !(res && res.ok && res.count > 0)) {
+          showOnlineError(path, startPage, res && res.error);
+          return;
+        }
         if (!res || !res.ok || res.readable === false) {
           showComicBlocked(path, res || {});
           return;
@@ -874,6 +1392,14 @@
         _comicPages = (res.pages || []).map(String);
         _comicCount = parseInt(res.count, 10) || _comicPages.length;
         if (!_comicCount) { showComicBlocked(path, { reason: "unreadable" }); return; }
+        _comicRtl = !!res.rtl;
+        _comicStrip = !!res.strip;
+        if (_online) {
+          _onlineNear = { next: res.next, prev: res.prev };
+          if (!_title && res.title) setTitle(res.title);
+        }
+        applyModeVisibility();
+        syncSheet();
         var host = $id("readerComic");
         if (host) host.hidden = false;
         setStatus("");
@@ -884,8 +1410,19 @@
       })
       .catch(function () {
         if (!_open || _kind !== "comic" || seq !== _openSeq) return;
-        showComicBlocked(path, { reason: "network" });
+        if (_online) showOnlineError(path, startPage, "");
+        else showComicBlocked(path, { reason: "network" });
       });
+  }
+
+  /** The source did not deliver the chapter; its next answer may be different. */
+  function showOnlineError(path, startPage, text) {
+    setStatus(
+      esc(text || tr("Das Kapitel konnte nicht geladen werden.",
+                     "The chapter could not be loaded.")) +
+      ' <button type="button" class="mfr-btn" id="readerComicRetry">' +
+      esc(tr("Erneut versuchen", "Try again")) + "</button>", true);
+    $id("readerComicRetry").addEventListener("click", function () { openComic(path, startPage); });
   }
 
   /** The archive cannot be shown. Say why, and offer the way out if there is one. */
@@ -1043,7 +1580,7 @@
           if (state === "done") {
             loadPosition(_bookKey).then(function (pos) {
               if (!_open || _kind !== "comic" || seq !== _openSeq) return;
-              openComic(path, parseInt(pos.location, 10) || 1);
+              openComic(path, startPageFrom(pos));
             });
             return;
           }
@@ -1167,12 +1704,12 @@
     });
   }
 
-  function openEpub(url, startLocation, libTried) {
+  function openEpub(url, saved, libTried) {
     var seq = _openSeq;
     // epub.js (and JSZip) on first use, same as pdf.js in openPdf().
     if (!window.ePub && !libTried && typeof window.mfLoadLib === "function") {
       setStatus(esc(tr("Buch wird geladen…", "Loading book…")));
-      var again = function () { if (_open && seq === _openSeq) openEpub(url, startLocation, true); };
+      var again = function () { if (_open && seq === _openSeq) openEpub(url, saved, true); };
       window.mfLoadLib("epub").then(again, again);
       return;
     }
@@ -1185,12 +1722,25 @@
     var host = $id("readerEpub");
     host.hidden = false;
     host.innerHTML = "";
+    applyLayout();
+    _percent = saved.percent || 0;
     try {
       _book = window.ePub(url);
+      // The reader's stylesheet belongs into the section before epub.js lays it
+      // out. injectStyles() alone comes after it has looked up the page to show,
+      // and the text then moved away from that page.
+      _book.opened.then(function () {
+        this.spine.hooks.serialize.register(function (output, section) {
+          section.output = section.output.replace(/<\/head>/i, function (end) {
+            return '<style id="' + STYLE_ID + '">' + readerRules() + "</style>" + end;
+          });
+        });
+      }.bind(_book)).catch(function () { /* reported by display() below */ });
       _rendition = _book.renderTo(host, {
         width: "100%",
         height: "100%",
-        spread: "none",
+        spread: _twoPages ? "always" : "none",
+        minSpreadWidth: 1,         // wide enough or not is decided in applyLayout()
         flow: _prefs.reader_flow === "scrolled" ? "scrolled-doc" : "paginated",
         allowScriptedContent: false
       });
@@ -1208,8 +1758,8 @@
     // this fallback that surfaced as "could not open the book" on a book that
     // opens perfectly well. Losing the position is the right price; refusing
     // to open the book is not.
-    var start = startLocation
-      ? _rendition.display(startLocation).catch(function () {
+    var start = saved.location
+      ? _rendition.display(saved.location).catch(function () {
           logLostPosition();
           return _rendition.display();
         })
@@ -1219,8 +1769,8 @@
       // Closed, or another book opened, before the first page was up.
       if (!_open || seq !== _openSeq) return;
       setStatus("");
-      applyEpubStyles();
       startSaveTimer();
+      window.MFReaderNotes.refresh();
       // Locations let epub.js report a real percentage instead of "chapter 3
       // of 12". Building them is a full pass over the text, so it happens in
       // the background and the reader stays usable while it runs -- and only
@@ -1235,13 +1785,18 @@
     });
 
     _rendition.on("relocated", function (location) {
+      var first = !_epubLocation;
       _epubLocation = (location && location.start && location.start.cfi) || "";
+      if (!_anchorHeld || _prefs.reader_flow === "scrolled") _anchor = _epubLocation;
+      noteReadingSpeed(location);
       updateChapterLabel(location);
-      updateEpubProgress(location);
+      updateEpubProgress(location, first);
     });
-    // Keys pressed inside the rendered document belong to the reader too --
-    // without this, arrow keys stop working the moment the text has focus.
-    _rendition.on("keyup", onKey);
+    _rendition.on("rendered", function (section, view) {
+      // Reflowed text takes its marks along.
+      view.on("resized", function () { window.MFReaderNotes.draw(); });
+      window.MFReaderNotes.draw();
+    });
 
     // The book renders inside an iframe, and an iframe is a separate document:
     // its events never reach a listener on the overlay. While reading, the
@@ -1259,9 +1814,7 @@
         ["mousemove", "pointerdown", "wheel", "touchstart"].forEach(function (evt) {
           doc.addEventListener(evt, wakeChrome, { passive: true });
         });
-        // A tap in the middle of the page is the standard reader gesture for
-        // "show me the controls"; the outer tap zones handle the edges.
-        doc.addEventListener("click", function () { wakeChrome(); }, { passive: true });
+        bindBookInput(contents);
       });
     } catch (e) { /* older epub.js without content hooks */ }
   }
@@ -1274,41 +1827,288 @@
     }
   }
 
-  function updateEpubProgress(location) {
-    if (!_book) return;
+  // ---- pointer on the book's own page ----
+
+  var TAP_EDGE = 0.22;          // the outer part of a page that turns it
+  var TAP_EDGE_MAX = 140;
+
+  /** -1 for the left edge of a stage, 1 for the right one, else 0. */
+  function tapSide(x, width) {
+    var edge = Math.min(width * TAP_EDGE, TAP_EDGE_MAX);
+    return x < edge ? -1 : x > width - edge ? 1 : 0;
+  }
+
+  function bindBookInput(contents) {
+    var doc = contents.document;
+    var timer = null, pressed = false, hadSelection = false;
+    var selecting = function () { return !contents.window.getSelection().isCollapsed; };
+    var settle = function () {
+      clearTimeout(timer);
+      // Not while the button is still down: the popup would get in the way.
+      timer = setTimeout(function () {
+        if (!pressed && contents.document && _rendition) window.MFReaderNotes.selected(contents);
+      }, 250);
+    };
+    // Keys pressed inside the rendered document belong to the reader too --
+    // without this, arrow keys stop working the moment the text has focus. Not
+    // through epub.js: its listeners are passive, and Ctrl+F opened the
+    // browser's search as well.
+    doc.addEventListener("keydown", onKey);
+    doc.addEventListener("selectionchange", settle);
+    doc.addEventListener("pointerdown", function (ev) {
+      pressed = ev.pointerType === "mouse";
+      hadSelection = selecting();
+    });
+    ["pointerup", "pointercancel"].forEach(function (name) {
+      doc.addEventListener(name, function () { pressed = false; if (selecting()) settle(); });
+    });
+    // Captured, so that a link inside the book never gets to epub.js, which
+    // would follow it without a way back.
+    doc.addEventListener("click", function (ev) {
+      wakeChrome();
+      var link = ev.target.closest && ev.target.closest("a[href]");
+      if (link && openBookLink(link, contents, ev)) return;
+      // Selecting ends in a click, and so does dropping a selection.
+      if (selecting() || hadSelection) return;
+      if (closePanels()) return;
+      var frame = contents.window.frameElement.getBoundingClientRect();
+      var item = window.MFReaderNotes.at(ev.clientX, ev.clientY);
+      if (item) { window.MFReaderNotes.open(item); return; }
+      if (_prefs.reader_flow === "scrolled") return;
+      var stage = $id("readerEpub").getBoundingClientRect();
+      var side = tapSide(ev.clientX + frame.left - stage.left, stage.width);
+      if (side < 0) goLeft(); else if (side > 0) goRight();
+    }, true);
+  }
+
+  /** Put away what a click somewhere else dismisses; true when there was something. */
+  function closePanels() {
+    var had = false;
+    if (window.MFReaderNotes.isOpen()) { window.MFReaderNotes.close(); had = true; }
+    if (!$id("readerSheet").hidden) { toggleSheet(false); had = true; }
+    if (!$id("readerToc").hidden && !panelDocked()) { toggleToc(false); had = true; }
+    return had;
+  }
+
+  // ---- links inside the book ----
+
+  var NOTE_MAX = 700;           // characters: longer than this is not a footnote
+  var NOTEREF_MAX = 4000;       // unless the book says that it is one
+
+  /** The section an href of the book points to; `from` is where it is written. */
+  function sectionOf(href, from) {
+    var path = String(href || "").split("#")[0];
+    if (!path) return from || null;
+    try { path = decodeURIComponent(new URL(path, "http://b/" + (from ? from.href : "")).pathname.slice(1)); }
+    catch (e) { /* taken as it is */ }
+    var found = _book.spine.get(path);
+    if (found) return found;
+    // Contents written relative to another folder than the one of the package.
+    var tail = path.split("/").pop();
+    _book.spine.each(function (section) {
+      if (!found && section.href.split("/").pop() === tail) found = section;
+    });
+    return found || null;
+  }
+
+  function hasType(el, name) {
+    return (el.getAttribute("epub:type") || "").split(/\s+/).indexOf(name) !== -1 ||
+           el.getAttribute("role") === "doc-" + name;
+  }
+
+  /** Follow a link of the book, or show the footnote it stands for. False: not ours. */
+  function openBookLink(link, contents, ev) {
+    var href = link.getAttribute("href");
+    if (/^[a-z][a-z0-9+.-]*:/i.test(href)) return false;
+    ev.preventDefault();
+    ev.stopPropagation();
+    var from = _book.spine.get(contents.sectionIndex);
+    var section = sectionOf(href, from);
+    if (!section) return true;
+    var id = href.indexOf("#") < 0 ? "" : href.slice(href.indexOf("#") + 1);
+    try { id = decodeURIComponent(id); } catch (e) { /* taken as it is */ }
+    var go = function () { jumpEpub(section.href + (id ? "#" + id : "")); };
+    var sure = hasType(link, "noteref");
+    // A note's own link back up is not a reference to a note.
+    if (!id || hasType(link, "backlink") || (!sure && link.textContent.trim().length > 8)) { go(); return true; }
+    var same = section === from;
+    var seq = _openSeq;
+    var frame = contents.window.frameElement.getBoundingClientRect(), r = link.getBoundingClientRect();
+    var rect = { left: r.left + frame.left, right: r.right + frame.left,
+                 top: r.top + frame.top, bottom: r.bottom + frame.top };
+    (same ? Promise.resolve(contents.document) : _book.load(section.url)).then(function (doc) {
+      if (!_open || seq !== _openSeq) return;
+      var text = noteText(doc.getElementById(id), link, same, section.index > from.index, sure);
+      if (text) window.MFReaderNotes.showText(text, rect, go); else go();
+    }).catch(function () { if (_open && seq === _openSeq) go(); });
+    return true;
+  }
+
+  /** The words of the note at `target`, "" when that is no footnote. */
+  function noteText(target, link, same, later, sure) {
+    if (!target) return "";
+    // Notes come after the text that refers to them; the other direction is a way back.
+    if (!sure && (same ? !(link.compareDocumentPosition(target) & 4) : !later)) return "";
+    var box = target.closest("aside, li, dd, p, div, section, td") || target;
+    if (/^(section|div)$/i.test(box.localName) && box !== target) box = target;
+    if (!sure && (/^h[1-6]$/i.test(target.localName) || box.querySelector("h1, h2, h3, h4, h5, h6"))) return "";
+    box = box.cloneNode(true);
+    Array.prototype.forEach.call(box.querySelectorAll("a"), function (a) {
+      if (hasType(a, "backlink") || /^[↩↑←\uFE0E\s]+$/.test(a.textContent)) a.remove();
+    });
+    var text = box.textContent.replace(/\s+/g, " ").trim();
+    return text.length > (sure ? NOTEREF_MAX : NOTE_MAX) ? "" : text;
+  }
+
+  // ---- progress ----
+
+  /** Is the index there? It is filled section by section, and until the last one
+   *  is in, epub.js answers every question with 0. */
+  function locationsReady() { return _book.locations.total > 0; }
+
+  function updateEpubProgress(location, first) {
+    if (!_book || !_rendition) return;
+    location = location || _rendition.location;
     try {
-      if (_book.locations && _book.locations.length()) {
-        var cfi = _epubLocation || (location && location.start && location.start.cfi);
-        if (cfi) _percent = (_book.locations.percentageFromCfi(cfi) || 0) * 100;
+      if (location && location.atEnd) {
+        _percent = 100;
+      } else if (locationsReady()) {
+        if (_epubLocation) _percent = (_book.locations.percentageFromCfi(_epubLocation) || 0) * 100;
+      } else if (location && location.start && !first) {
+        // Until the index is there every section counts the same. The page the
+        // book opens on keeps the percentage it was saved with.
+        var at = location.start;
+        _percent = (at.index + (at.displayed.page - 1) / at.displayed.total) / _book.spine.length * 100;
       }
     } catch (e) { /* locations not ready yet */ }
     updateProgressUi();
+    $id("readerTimeLeft").textContent = timeLeftText(location);
   }
 
-  var _tocEntries = [];
+  // ---- how long the chapter still takes ----
+
+  var CPM_KEY = "mf-reader-cpm";
+  var CPM_MIN = 250, CPM_MAX = 4000;   // characters a minute somebody can be reading at
+  var _cpm = 0;
+  var _turn = null;             // {cfi, at, chars}: the page on screen and since when
+  var _turning = false;         // the next move is a page turn, not a jump
+
+  function readingSpeed() {
+    if (!_cpm) {
+      try { _cpm = parseFloat(localStorage.getItem(CPM_KEY)); } catch (e) { /* private mode */ }
+      if (!(_cpm >= CPM_MIN && _cpm <= CPM_MAX)) _cpm = 1200;
+    }
+    return _cpm;
+  }
+
+  /** Characters on one page of the section on screen, 0 when unknown. */
+  function pageChars(location) {
+    var view = _rendition.views().find({ index: location.start.index });
+    var total = location.start.displayed.total;
+    return view && view.contents && total ? view.contents.document.body.textContent.length / total : 0;
+  }
+
+  function noteReadingSpeed(location) {
+    if (!location || !location.start || (_turn && _turn.cfi === location.start.cfi)) return;
+    var now = Date.now();
+    if (_turning && _turn && _turn.chars > 200) {
+      var cpm = _turn.chars / ((now - _turn.at) / 60000);
+      // Leafing through and pages left open say nothing about reading.
+      if (cpm >= CPM_MIN && cpm <= CPM_MAX) {
+        _cpm = readingSpeed() * 0.85 + cpm * 0.15;
+        try { localStorage.setItem(CPM_KEY, String(Math.round(_cpm))); } catch (e) { /* private mode */ }
+      }
+    }
+    _turning = false;
+    var pages = location.end.index === location.start.index
+      ? location.end.displayed.page - location.start.displayed.page + 1 : 1;
+    _turn = { cfi: location.start.cfi, at: now, chars: pageChars(location) * pages };
+  }
+
+  /** The page of its section a contents entry starts on; 0 when that cannot be told. */
+  function entryPage(entry, view) {
+    if (!entry.id) return 1;
+    var el = view.contents.document.getElementById(entry.id);
+    if (!el || (_book.package.metadata.direction || "ltr") !== "ltr") return 0;
+    var box = el.getBoundingClientRect();
+    return 1 + (_prefs.reader_flow === "scrolled" ? Math.floor(box.top / $id("readerEpub").clientHeight)
+                                                  : Math.floor(box.left / _rendition._layout.pageWidth));
+  }
+
+  /** Minutes to the next entry of the contents, null when that cannot be told. */
+  function minutesLeft(location) {
+    if (!location || !location.start || _tocAt < 0) return null;
+    var here = location.start, view = _rendition.views().find({ index: here.index });
+    var chars = pageChars(location);
+    if (!chars) return null;
+    var next = _tocEntries[_tocAt + 1];
+    if (next && next.index < here.index) return null;
+    var until = here.displayed.total + 1;
+    if (next && next.index === here.index) {
+      until = entryPage(next, view);
+      if (until <= here.displayed.page) return null;
+    }
+    var left = chars * (until - here.displayed.page);
+    // Sections the contents do not name belong to the chapter as well.
+    for (var i = here.index + 1, end = next ? next.index : _book.spine.length; i < end; i++) {
+      if (!locationsReady()) return null;
+      var base = "epubcfi(" + _book.spine.get(i).cfiBase + "!";
+      left += EPUB_LOC_CHARS * _book.locations._locations.filter(function (cfi) {
+        return cfi.indexOf(base) === 0;
+      }).length;
+    }
+    return left / readingSpeed();
+  }
+
+  function timeLeftText(location) {
+    var minutes = minutesLeft(location);
+    if (minutes === null) return "";
+    if (minutes < 1) return tr("noch unter 1 Min. im Kapitel", "under 1 min left in the chapter");
+    minutes = Math.round(minutes);
+    return tr("noch " + minutes + " Min. im Kapitel", minutes + " min left in the chapter");
+  }
+
+  // ---- contents ----
+
+  var _tocEntries = [];         // {href, label, depth, index: section, id: anchor in it}
+  var _tocAt = -1;              // the one that is on screen
   var _tocScanned = false;   // the spine fallback has already run (or is running)
+
+  /** The entry a place in the book belongs to. `doc` and `node` tell the entries
+   *  of one section apart; without them its first one counts. */
+  function tocAt(index, doc, node) {
+    var at = -1;
+    _tocEntries.forEach(function (entry, i) {
+      if (entry.index < 0 || entry.index > index) return;
+      if (at >= 0 && _tocEntries[at].index > entry.index) return;
+      if (entry.index === index && entry.id) {
+        if (!doc && at >= 0 && _tocEntries[at].index === index) return;
+        var el = doc && doc.getElementById(entry.id);
+        if (el && node && (el.compareDocumentPosition(node) & 2)) return;
+      }
+      at = i;
+    });
+    return at;
+  }
+
+  function chapterName(index, doc, node) {
+    var at = tocAt(index, doc, node);
+    return at < 0 ? "" : _tocEntries[at].label;
+  }
 
   function updateChapterLabel(location) {
     if (!_tocEntries.length || !location || !location.start) return;
-    var href = String(location.start.href || "").split("#")[0];
-    var label = "";
-    for (var i = 0; i < _tocEntries.length; i++) {
-      if (chapterHref(_tocEntries[i].href) === href) { label = _tocEntries[i].label; break; }
-    }
-    if (label) _chapterLabel = label;
-    markCurrentChapter(href);
+    // Judged by the end of the page, so a chapter that starts on it counts.
+    var end = location.end, range = null;
+    try { range = _rendition.getRange(end.cfi); } catch (e) { /* first entry of the section */ }
+    _tocAt = tocAt(end.index, range && range.startContainer.ownerDocument, range && range.startContainer);
+    _chapterLabel = _tocAt < 0 ? "" : _tocEntries[_tocAt].label;
+    markCurrentChapter();
   }
 
-  function chapterHref(href) {
-    return String(href || "").split("#")[0].replace(/^\.?\//, "");
-  }
-
-  function markCurrentChapter(href) {
-    var list = $id("readerChapters");
-    if (!list) return;
-    Array.prototype.forEach.call(list.querySelectorAll("[data-href]"), function (btn) {
-      btn.classList.toggle("is-current",
-        chapterHref(btn.getAttribute("data-href")) === chapterHref(href));
+  function markCurrentChapter() {
+    Array.prototype.forEach.call($id("readerChapters").querySelectorAll("[data-toc]"), function (btn, i) {
+      btn.classList.toggle("is-current", i === _tocAt);
     });
   }
 
@@ -1327,28 +2127,34 @@
 
   function renderChapters(entries, note) {
     var list = $id("readerChapters");
-    var head = $id("readerChaptersHead");
     if (!list) return;
-    if (head) head.hidden = false;
     if (!entries.length) {
       list.innerHTML = '<p class="mfr-toc-empty">' + esc(note ||
         tr("Dieses Buch hat kein Inhaltsverzeichnis.", "This book has no table of contents.")) + "</p>";
       return;
     }
+    entries.forEach(function (entry) {
+      var section = sectionOf(entry.href);
+      entry.index = section ? section.index : -1;
+      entry.id = (entry.href || "").split("#")[1] || "";
+    });
     list.innerHTML = entries.map(function (item) {
-      return '<button type="button" class="mfr-toc-item" data-depth="' + (item.depth || 0) +
-        '" data-href="' + esc(item.href) + '">' + esc(item.label) + "</button>";
+      return '<button type="button" class="mfr-toc-item" data-toc data-depth="' + (item.depth || 0) +
+        '">' + esc(item.label) + "</button>";
     }).join("");
-    Array.prototype.forEach.call(list.querySelectorAll("[data-href]"), function (btn) {
+    Array.prototype.forEach.call(list.querySelectorAll("[data-toc]"), function (btn, i) {
       btn.addEventListener("click", function () {
-        if (_rendition) _rendition.display(btn.getAttribute("data-href"));
-        toggleToc(false);
+        var entry = entries[i];
+        var section = _book.spine.get(entry.index);
+        if (entry.index < 0 || !section) return;
+        jumpEpub(section.href + (entry.id ? "#" + entry.id : ""));
+        leavePanel();
       });
     });
     try {
-      if (_rendition && _rendition.currentLocation) {
-        updateChapterLabel(_rendition.currentLocation());
-        updateProgressUi();
+      if (_rendition && _rendition.location) {
+        updateChapterLabel(_rendition.location);
+        updateEpubProgress();
       }
     } catch (e) { /* location not settled yet */ }
   }
@@ -1536,11 +2342,125 @@
     _bookmarks.sort(function (a, b) { return (a.percent || 0) - (b.percent || 0); });
   }
 
-  function goToBookmark(entry) {
-    if (entry.kind === "pdf") pdfGoTo(parseInt(entry.location, 10) || 1);
+  function goToPlace(entry) {
+    if (entry.kind === "pdf") pdfGoTo(parseInt(entry.location, 10) || 1, false);
     else if (entry.kind === "comic") comicGoTo((parseInt(entry.location, 10) || 1) - 1);
-    else if (_rendition) _rendition.display(entry.location).catch(function () {});
-    toggleToc(false);
+    else if (_rendition) showEpub(entry.location).catch(function () {});
+  }
+
+  // ---- jumping, and the way back ----
+  // Whatever leaves the page other than by turning it offers the place it left
+  // for a while. Several jumps in a row are one search for something: the
+  // place to go back to stays the one where the reading stopped.
+
+  var BACK_MS = 20000;
+  var _back = null;             // {location, kind}
+  var _backTimer = null;
+
+  function rememberPlace() {
+    var location = currentLocation();
+    if (!_back && location) {
+      _back = { location: location, kind: _kind };
+      $id("readerBackLabel").textContent = _kind === "epub"
+        ? tr("Zurück zu ", "Back to ") + Math.round(_percent) + "%"
+        : tr("Zurück zu Seite ", "Back to page ") + location;
+    }
+    $id("readerBack").hidden = !_back;
+    clearTimeout(_backTimer);
+    _backTimer = setTimeout(forgetPlace, BACK_MS);
+  }
+
+  function forgetPlace() {
+    clearTimeout(_backTimer);
+    _back = null;
+    var btn = $id("readerBack");
+    if (document.activeElement === btn) $id("readerShell").focus({ preventScroll: true });
+    btn.hidden = true;
+  }
+
+  function goBack() {
+    var place = _back;
+    forgetPlace();
+    if (place) goToPlace(place);
+  }
+
+  /** Go to an href or CFI of the book. Resolves once it is on screen. */
+  function jumpEpub(target) {
+    if (!_rendition) return Promise.resolve();
+    rememberPlace();
+    return showEpub(target).catch(function () {
+      _anchor = _epubLocation;
+      showNote(tr("Diese Stelle gibt es in dieser Datei nicht.", "This file does not have that place."));
+    }).then(function () { return new Promise(function (done) { requestAnimationFrame(done); }); });
+  }
+
+  // ---- the progress line ----
+
+  var SEEK_EPUB = 1000;         // steps the line has for a book without fixed pages
+  var _seeking = false;         // it is being dragged; the book must not move it
+
+  function seekPages() { return _kind === "pdf" ? (_pdf ? _pdf.numPages : 0) : _kind === "comic" ? _comicCount : 0; }
+
+  /** What lies at a part (0..1) of the book: {target, index}. */
+  function epubAt(part) {
+    if (locationsReady()) {
+      var cfi = _book.locations.cfiFromPercentage(part);
+      return { target: cfi, index: _book.spine.get(cfi).index };
+    }
+    var section = _book.spine.get(Math.min(_book.spine.length - 1, Math.floor(part * _book.spine.length)));
+    return { target: section.href, index: section.index };
+  }
+
+  function seekText(value) {
+    if (_kind !== "epub") return tr("Seite ", "Page ") + value + " / " + seekPages();
+    var name = chapterName(epubAt(value / SEEK_EPUB).index);
+    return Math.round(value / SEEK_EPUB * 100) + "%" + (name ? " · " + name : "");
+  }
+
+  function syncSeek() {
+    var line = $id("readerSeek");
+    if (_seeking) return;
+    // The line works as soon as the book is on screen, which is when saving starts.
+    line.disabled = !_saveTimer;
+    var pages = seekPages();
+    line.min = pages ? 1 : 0;
+    line.max = pages || SEEK_EPUB;
+    line.dir = comicRtl() ? "rtl" : "ltr";
+    line.value = _kind === "pdf" ? _pdfPage : _kind === "comic" ? _comicPage + 1 : Math.round(_percent * SEEK_EPUB / 100);
+    if (!line.disabled) line.setAttribute("aria-valuetext", seekText(+line.value));
+    fillSeek();
+  }
+
+  function fillSeek() {
+    var line = $id("readerSeek");
+    var part = (line.value - line.min) / (line.max - line.min) || 0;
+    line.style.setProperty("--mfr-at", part * 100 + "%");
+    return part;
+  }
+
+  function onSeekInput() {
+    var line = $id("readerSeek"), label = $id("readerSeekLabel");
+    _seeking = true;
+    var part = fillSeek();
+    label.textContent = seekText(+line.value);
+    label.hidden = false;
+    if (line.dir === "rtl") part = 1 - part;
+    // Above the thumb, but never over the edge of the reader.
+    var shell = $id("readerShell").getBoundingClientRect(), box = line.getBoundingClientRect();
+    var half = label.offsetWidth / 2;
+    var x = box.left - shell.left + 8 + part * (box.width - 16);
+    label.style.left = Math.max(half + 8, Math.min(shell.width - half - 8, x)) + "px";
+    wakeChrome();
+  }
+
+  function onSeekDone() {
+    var value = +$id("readerSeek").value;
+    $id("readerSeekLabel").hidden = true;
+    if (!_seeking) return;
+    _seeking = false;
+    if (_kind === "epub") { if (_rendition) jumpEpub(epubAt(value / SEEK_EPUB).target); return; }
+    rememberPlace();
+    goToPlace({ kind: _kind, location: value });
   }
 
   var _TRASH_SVG =
@@ -1550,13 +2470,16 @@
 
   function renderBookmarks() {
     var host = $id("readerBookmarks");
-    var head = $id("readerBookmarksHead");
     if (!host) return;
     // A CFI written by the EPUB means nothing to the PDF of the same book, so
     // only the ones this engine can actually jump to are offered.
     var usable = _bookmarks.filter(function (b) { return (b.kind || "epub") === _kind; });
-    if (head) head.hidden = !usable.length;
-    if (!usable.length) { host.innerHTML = ""; return; }
+    if (!usable.length) {
+      host.innerHTML = '<p class="mfr-toc-empty">' + esc(
+        tr("Noch keine Lesezeichen. Das Symbol oben setzt eines auf dieser Seite.",
+           "No bookmarks yet. The icon at the top sets one on this page.")) + "</p>";
+      return;
+    }
 
     host.innerHTML = usable.map(function (entry, index) {
       var pct = Math.round(entry.percent || 0);
@@ -1573,7 +2496,9 @@
 
     Array.prototype.forEach.call(host.querySelectorAll("[data-mark]"), function (btn) {
       btn.addEventListener("click", function () {
-        goToBookmark(usable[parseInt(btn.getAttribute("data-mark"), 10)]);
+        rememberPlace();
+        goToPlace(usable[parseInt(btn.getAttribute("data-mark"), 10)]);
+        leavePanel();
       });
     });
     Array.prototype.forEach.call(host.querySelectorAll("[data-drop]"), function (btn) {
@@ -1587,14 +2512,20 @@
 
   function next() {
     if (_kind === "comic") comicNext();
-    else if (_kind === "epub" && _rendition) _rendition.next();
+    else if (_kind === "epub" && _rendition) { _turning = true; _anchorHeld = false; _rendition.next(); }
+    else if (_kind === "pdf" && _pdf && _pdfPage >= _pdf.numPages) openChapter("next");
     else if (_kind === "pdf") pdfGoTo(_pdfPage + 1);
   }
   function prev() {
     if (_kind === "comic") comicPrev();
-    else if (_kind === "epub" && _rendition) _rendition.prev();
+    else if (_kind === "epub" && _rendition) { _anchorHeld = false; _rendition.prev(); }
+    else if (_kind === "pdf" && _pdf && _pdfPage <= 1) openChapter("prev");
     else if (_kind === "pdf") pdfGoTo(_pdfPage - 1);
   }
+  // What sits or points left or right on screen, as opposed to next and prev,
+  // which follow the story.
+  function goLeft() { if (comicRtl()) next(); else prev(); }
+  function goRight() { if (comicRtl()) prev(); else next(); }
 
   function toggleSheet(force) {
     var sheet = $id("readerSheet");
@@ -1616,86 +2547,184 @@
       ["#readerWidth [data-width]", "data-width", _prefs.reader_width],
       ["#readerThemes [data-theme]", "data-theme", _prefs.reader_theme],
       ["#readerFlow [data-flow]", "data-flow", _prefs.reader_flow],
+      ["#readerPages [data-pages]", "data-pages", _twoPages ? "two" : "one"],
+      ["[data-pdf-fit]", "data-pdf-fit", _pdfZoom],
+      ["#readerPdfDark [data-pdf-dark]", "data-pdf-dark", _prefs.reader_pdf_dark],
       ["#readerComicPages [data-comic-spread]", "data-comic-spread",
-        _comicPrefs.spread ? "double" : "single"],
+        comicMode()],
+      ["#readerComicDir [data-comic-dir]", "data-comic-dir", _comicPrefs.dir],
       ["#readerComicCover [data-comic-cover]", "data-comic-cover", _comicPrefs.cover],
       ["#readerComicFit [data-comic-fit]", "data-comic-fit", _comicPrefs.fit]
     ];
     pairs.forEach(function (p) {
       Array.prototype.forEach.call(document.querySelectorAll(p[0]), function (b) {
-        b.classList.toggle("active", b.getAttribute(p[1]) === String(p[2]));
+        var on = b.getAttribute(p[1]) === String(p[2]);
+        b.classList.toggle("active", on);
+        b.setAttribute("aria-pressed", on ? "true" : "false");
       });
     });
     var label = $id("readerSizeLabel");
     if (label) label.textContent = _prefs.reader_font + "%";
     var zoomLabel = $id("readerComicZoomLabel");
     if (zoomLabel) zoomLabel.textContent = _comicPrefs.zoom + "%";
+    Array.prototype.forEach.call(document.querySelectorAll('[data-pdf-zoom="reset"]'), function (b) {
+      b.textContent = pdfPercent() + "%";
+    });
   }
 
   /** Which controls this engine actually has. */
   function applyModeVisibility() {
-    // The chapter list and the flow switch only mean something for reflowable
-    // text; a PDF has fixed pages and its own outline, a comic has neither.
+    // Chapters, highlights and everything about type only mean something for
+    // reflowable text; a PDF has fixed pages, a comic not even text.
     Array.prototype.forEach.call(document.querySelectorAll("[data-reader-epub-only]"),
       function (el) { el.hidden = _kind !== "epub"; });
     Array.prototype.forEach.call(document.querySelectorAll("[data-reader-comic-only]"),
       function (el) { el.hidden = _kind !== "comic"; });
-    // Typeface, size, spacing and measure are decisions about running text. A
-    // scanned page has none of them, and offering them there is offering
-    // controls that visibly do nothing.
+    Array.prototype.forEach.call(document.querySelectorAll("[data-reader-pdf-only]"),
+      function (el) { el.hidden = _kind !== "pdf"; });
     Array.prototype.forEach.call(document.querySelectorAll("[data-reader-text-only]"),
       function (el) { el.hidden = _kind === "comic"; });
     // Where the cover sits is only a question once there are two pages to sit
     // between.
     var coverRow = $id("readerComicCoverRow");
-    if (coverRow) coverRow.hidden = _kind !== "comic" || !_comicPrefs.spread;
+    if (coverRow) coverRow.hidden = _kind !== "comic" || comicMode() !== "double";
+    // A strip is always as wide as the screen allows and always runs down.
+    var strip = comicStripOn();
+    ["readerComicDirRow", "readerComicFitRow"].forEach(function (id) {
+      var row = $id(id);
+      if (row) row.hidden = _kind !== "comic" || strip;
+    });
+    var stage = $id("readerStage");
+    if (stage) stage.classList.toggle("is-strip", strip);
+    // A scrolled book has one column, and a phone has room for one.
+    var scrolled = _kind === "epub" && _prefs.reader_flow === "scrolled";
+    $id("readerPagesRow").hidden = _kind !== "epub" || scrolled || stage.clientWidth < TWO_PAGES_MIN_W;
+    var shell = $id("readerShell");
+    shell.setAttribute("data-kind", _kind);
+    shell.classList.toggle("is-scrolled", scrolled);
+    shell.classList.toggle("is-pdf-dark", _kind === "pdf" && _prefs.reader_pdf_dark === "1");
+    // The buttons keep their side of the screen, so their names swap.
+    var rtl = comicRtl();
+    [["readerPrev", !rtl], ["readerPrevBtn", !rtl], ["readerNext", rtl], ["readerNextBtn", rtl]]
+      .forEach(function (b) {
+        var el = $id(b[0]);
+        if (el) el.setAttribute("aria-label", b[1] ? _turnLabels.prev : _turnLabels.next);
+      });
   }
+
+  // ---- side panel ----
+
+  var _tab = "toc";
+
+  /** On a wide screen the panel stands next to the page and stays open. */
+  function panelDocked() { return window.matchMedia("(min-width: 1200px)").matches; }
+
+  /** After a jump out of the panel: get it out of the way where it covers the page. */
+  function leavePanel() { if (!panelDocked()) toggleToc(false); }
 
   function toggleToc(force) {
     var panel = $id("readerToc");
-    if (!panel) return;
     var show = force === undefined ? panel.hidden : force;
+    if (show === !panel.hidden) return;
+    var hadFocus = panel.contains(document.activeElement);
     panel.hidden = !show;
-    // Deriving a chapter list from the spine means opening every section of
-    // the book, so it happens the first time someone asks to see the list --
-    // never on the way to the first page.
-    if (show && _kind === "epub") ensureSpineToc();
+    $id("readerShell").classList.toggle("has-panel", show);
+    $id("readerTocBtn").setAttribute("aria-expanded", show ? "true" : "false");
+    $id("readerTocBtn").classList.toggle("active", show);
+    if (show) showTab(_tab);
+    else if (hadFocus) $id("readerTocBtn").focus({ preventScroll: true });
+    if (panelDocked() && _open) onResize();
     if (show) wakeChrome();
   }
 
+  function showTab(tab) {
+    var buttons = Array.prototype.filter.call(document.querySelectorAll("#readerTabs [data-tab]"),
+      function (b) { return !b.hidden; });
+    // Not every kind of book has every list.
+    if (!buttons.some(function (b) { return b.getAttribute("data-tab") === tab; })) tab = "marks";
+    _tab = tab;
+    buttons.forEach(function (b) {
+      var on = b.getAttribute("data-tab") === tab;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-pressed", on ? "true" : "false");
+      if (on && tab !== "search") b.focus({ preventScroll: true });
+    });
+    Array.prototype.forEach.call(document.querySelectorAll("#readerToc [data-pane]"), function (pane) {
+      pane.hidden = pane.getAttribute("data-pane") !== tab;
+    });
+    // Deriving a chapter list from the spine means opening every section of
+    // the book, so it happens the first time someone asks to see the list --
+    // never on the way to the first page.
+    if (tab === "toc" && _kind === "epub") ensureSpineToc();
+    if (tab === "toc") {
+      var now = $id("readerChapters").querySelector(".is-current");
+      if (now) now.scrollIntoView({ block: "center" });
+    }
+    if (tab === "search") $id("readerSearchInput").select();
+  }
+
+  function openSearch() {
+    if (_kind === "comic") return;
+    toggleSheet(false);
+    _tab = "search";
+    if ($id("readerToc").hidden) toggleToc(true); else showTab("search");
+  }
+
+  // What reader_text.js searches: a section of an EPUB, a page of a PDF.
+  var _search = {
+    parts: function () {
+      return _kind === "pdf" ? (_pdf ? _pdf.numPages : 0) : _rendition && _saveTimer ? _book.spine.length : 0;
+    },
+    find: function (i, re, max) {
+      var text = window.MFReaderText;
+      if (_kind === "pdf") {
+        return pdfPageText(i + 1).then(function (words) {
+          return text.matches(words, re, max).map(function (m, nth) {
+            return { group: tr("Seite ", "Page ") + (i + 1), excerpt: text.excerpt(words, m),
+                     page: i + 1, nth: nth, re: re };
+          });
+        });
+      }
+      var section = _book.spine.get(i);
+      return _book.load(section.url).then(function (doc) {
+        var body = doc.querySelector("body");
+        if (!body) return [];
+        var index = text.indexText(body);
+        return text.matches(index.text, re, max).map(function (m) {
+          var range = text.rangeOf(index, m[0], m[1]);
+          return { group: chapterName(i, doc, range.startContainer) || tr("Abschnitt ", "Section ") + (i + 1),
+                   excerpt: text.excerpt(index.text, m), cfi: section.cfiFromRange(range) };
+        });
+      });
+    },
+    go: function (hit) {
+      if (hit.page) {
+        rememberPlace();
+        _pdfHit = hit;
+        pdfGoTo(hit.page, false);
+        showPdfHit();
+      } else {
+        jumpEpub(hit.cfi).then(function () {
+          var range = _rendition && _rendition.getRange(hit.cfi);
+          var view = range && _rendition.views().find({ index: new window.ePub.CFI(hit.cfi).spinePos });
+          if (view) window.MFReaderText.flash(view.element, range, 0, 0);
+        });
+      }
+      leavePanel();
+    }
+  };
+
   function setFont(delta) {
-    // In a comic the same control zooms the page. There is no text to resize,
+    // In a comic or PDF the same key zooms the page. There is no text to resize,
     // and "+ makes it bigger" is what the key means either way.
     if (_kind === "comic") { setComicZoom(delta); return; }
+    if (_kind === "pdf") { stepPdfZoom(delta); return; }
     var size = delta === "reset"
       ? 100
       : Math.max(70, Math.min(220, parseInt(_prefs.reader_font, 10) + delta));
     savePref("reader_font", size);
     syncSheet();
-    if (_kind === "epub") applyEpubStyles();
-    else if (_kind === "pdf") { _pdfScale = 1.1 * (size / 100); rerenderPdf(); }
-  }
-
-  function rerenderPdf() {
-    var host = $id("readerPdf");
-    if (!host) return;
-    Array.prototype.forEach.call(host.querySelectorAll(".mfr-pdf-page"), function (c) {
-      c.removeAttribute("data-rendered");
-    });
-    // Cancelled, not just forgotten: a paint at the old size would otherwise
-    // still mark its page as done, or collide with the new paint on the same
-    // canvas (pdf.js refuses two renders into one canvas).
-    Object.keys(_pdfRendering).forEach(cancelPdfRender);
-    if (_pdf) {
-      var seq = _openSeq;
-      _pdf.getPage(1).then(function (first) {
-        if (!_open || seq !== _openSeq) return;
-        sizePdfPlaceholders(first);
-        renderPdfWindow();
-      });
-    } else {
-      renderPdfWindow();
-    }
+    if (_kind === "epub") restyleEpub();
   }
 
   function setTheme(theme) {
@@ -1706,52 +2735,94 @@
 
   function setFace(face) {
     savePref("reader_face", face);
-    if (_kind === "epub") applyEpubStyles();
+    if (_kind === "epub") restyleEpub();
     syncSheet();
   }
 
   function setLead(lead) {
     savePref("reader_lead", lead);
-    if (_kind === "epub") applyEpubStyles();
+    if (_kind === "epub") restyleEpub();
     syncSheet();
   }
 
   function setWidth(width) {
     savePref("reader_width", width);
-    applyLayout();
-    // epub.js lays the text out in columns sized to its container, so a new
-    // measure only takes effect once it re-measures.
-    if (_rendition && _rendition.resize) { try { _rendition.resize(); } catch (e) {} }
+    layoutEpub();
+    syncSheet();
+  }
+
+  function setPages(pages) {
+    savePref("reader_pages", pages);
+    layoutEpub();
+    syncSheet();
+  }
+
+  function setPdfDark(on) {
+    savePref("reader_pdf_dark", on);
+    applyModeVisibility();
     syncSheet();
   }
 
   function setFlow(flow) {
     savePref("reader_flow", flow);
-    syncSheet();
     if (_kind === "epub" && _rendition) {
       _rendition.flow(flow === "scrolled" ? "scrolled-doc" : "paginated");
-      applyEpubStyles();
+      layoutEpub();
     }
+    applyModeVisibility();
+    syncSheet();
+  }
+
+  /** What the up and down keys and the wheel beside the page scroll, if anything. */
+  function scroller() {
+    if (comicStripOn()) return $id("readerComic");
+    if (_kind === "pdf") return $id("readerPdf");
+    return _kind === "epub" && _prefs.reader_flow === "scrolled"
+      ? $id("readerEpub").querySelector(".epub-container") : null;
   }
 
   function onKey(ev) {
     if (!_open) return;
+    var target = ev.target, overlay = $id("readerOverlay");
+    // A dialog that something else opened above the reader has its own keys.
+    if (target.ownerDocument === document && target !== document.body && !overlay.contains(target)) return;
     wakeChrome();
-    var target = ev.target;
-    if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) return;
+    if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key.toLowerCase() === "f" && _kind !== "comic") {
+      ev.preventDefault();
+      openSearch();
+      return;
+    }
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    if (ev.key === "Escape") {
+      // Nothing else on the page may take the same key as its own.
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (window.MFReaderNotes.isOpen()) window.MFReaderNotes.close();
+      else if (!$id("readerSheet").hidden) { toggleSheet(false); $id("readerSheetBtn").focus(); }
+      else if (!$id("readerToc").hidden) toggleToc(false);
+      else closeReader();
+      return;
+    }
+    if (ev.key === "Tab") { keepFocus(ev, overlay); return; }
+    if (target.tagName === "TEXTAREA" || target.isContentEditable ||
+        (target.tagName === "INPUT" && target.type !== "range")) return;
     switch (ev.key) {
-      case "Escape":
-        if (!$id("readerSheet").hidden) { toggleSheet(false); break; }
-        if (!$id("readerToc").hidden) { toggleToc(false); break; }
-        closeReader();
+      case "ArrowRight": goRight(); break;
+      case "ArrowLeft":  goLeft(); break;
+      case "PageDown":   next(); break;
+      case "PageUp":     prev(); break;
+      case "ArrowDown": case "ArrowUp":
+        if (target.type === "range") { if (ev.key === "ArrowDown") prev(); else next(); break; }
+        if (!scroller()) return;
+        scroller().scrollTop += ev.key === "ArrowDown" ? 120 : -120;
         break;
-      case "ArrowRight": case "PageDown": next(); break;
-      case "ArrowLeft":  case "PageUp":   prev(); break;
       case " ": case "Spacebar":
         // Comic only. A PDF and a scrolled EPUB both scroll on space, and
         // taking that away to turn a page would be a regression in two
         // formats to gain a shortcut in one.
         if (_kind !== "comic") return;
+        // Somebody walking the buttons with the keyboard presses them with it.
+        if (target.matches("button:focus-visible")) return;
         if (ev.shiftKey) prev(); else next();
         break;
       case "+": case "=": setFont(10); break;
@@ -1761,6 +2832,40 @@
       default: return;
     }
     ev.preventDefault();
+  }
+
+  /** Tab stays inside the reader; the page behind it is covered. */
+  function keepFocus(ev, overlay) {
+    if (!overlay.contains(ev.target)) return;
+    var all = Array.prototype.filter.call(overlay.querySelectorAll("button, input, textarea, a[href]"),
+      function (el) { return !el.disabled && el.offsetParent; });
+    var first = all[0], last = all[all.length - 1];
+    if (ev.shiftKey ? ev.target !== first && ev.target !== $id("readerShell") : ev.target !== last) return;
+    ev.preventDefault();
+    (ev.shiftKey ? last : first).focus();
+  }
+
+  // The async clipboard needs a secure context, and many instances run on
+  // plain http in the home network.
+  function copyText(text) {
+    var done = function (ok) {
+      showNote(ok ? tr("Kopiert", "Copied") : tr("Kopieren war nicht möglich.", "Copying was not possible."));
+    };
+    var fallback = function () {
+      var field = document.createElement("textarea"), focused = document.activeElement;
+      field.value = text;
+      field.style.cssText = "position:fixed;top:0;opacity:0";
+      $id("readerShell").appendChild(field);
+      field.select();
+      var ok = false;
+      try { ok = document.execCommand("copy"); } catch (e) { /* not allowed */ }
+      field.remove();
+      if (focused) focused.focus({ preventScroll: true });
+      done(ok);
+    };
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(text).then(function () { done(true); }, fallback);
+    } else fallback();
   }
 
   function toggleFullscreen() {
@@ -1777,25 +2882,34 @@
   // ---- open / close ----
 
   var _bound = false;
+  var _opener = null;            // what had the focus before the reader took it
+  var _turnLabels = {};          // the template's translated button names
   function bindOnce() {
     if (_bound) return;
     _bound = true;
-    document.addEventListener("keydown", onKey);
+    _turnLabels = { prev: $id("readerPrevBtn").getAttribute("aria-label"),
+                    next: $id("readerNextBtn").getAttribute("aria-label") };
+    document.addEventListener("keydown", onKey, true);
     // A hidden tab may never come back (closed, or the app swiped away on a
     // phone), so the position is written now, by a request that outlives the
     // page (see postPosition).
     document.addEventListener("visibilitychange", function () {
-      if (document.visibilityState === "hidden" && _open) savePosition(true);
+      if (document.visibilityState !== "hidden" || !_open) return;
+      savePosition(true);
+      window.MFReaderNotes.flush();
+      _turn = null;               // time away is not reading time
     });
 
     var clicks = [
       ["readerClose", closeReader],
-      ["readerPrev", prev], ["readerNext", next],
-      ["readerPrevBtn", prev], ["readerNextBtn", next],
+      ["readerPrev", goLeft], ["readerNext", goRight],
+      ["readerPrevBtn", goLeft], ["readerNextBtn", goRight],
       ["readerTocBtn", function () { toggleSheet(false); toggleToc(); }],
+      ["readerSearchBtn", openSearch],
+      ["readerBack", goBack],
       ["readerTocClose", function () { toggleToc(false); }],
       ["readerMarkBtn", toggleBookmark],
-      ["readerSheetBtn", function () { toggleToc(false); toggleSheet(); }],
+      ["readerSheetBtn", function () { leavePanel(); toggleSheet(); }],
       ["readerFullscreen", toggleFullscreen]
     ];
     clicks.forEach(function (pair) {
@@ -1810,7 +2924,14 @@
       ["#readerLead [data-lead]", "data-lead", setLead],
       ["#readerWidth [data-width]", "data-width", setWidth],
       ["#readerThemes [data-theme]", "data-theme", setTheme],
-      ["#readerFlow [data-flow]", "data-flow", setFlow]
+      ["#readerFlow [data-flow]", "data-flow", setFlow],
+      ["#readerPages [data-pages]", "data-pages", setPages],
+      ["#readerPdfDark [data-pdf-dark]", "data-pdf-dark", setPdfDark],
+      ["[data-pdf-fit]", "data-pdf-fit", setPdfZoom],
+      ["[data-pdf-zoom]", "data-pdf-zoom", function (raw) {
+        stepPdfZoom(raw === "reset" ? "reset" : parseInt(raw, 10));
+      }],
+      ["#readerTabs [data-tab]", "data-tab", showTab]
     ];
     groups.forEach(function (g) {
       Array.prototype.forEach.call(document.querySelectorAll(g[0]), function (b) {
@@ -1827,6 +2948,7 @@
     // The comic's own segmented controls, wired the same way as the ones above.
     var comicGroups = [
       ["#readerComicPages [data-comic-spread]", "data-comic-spread", setComicSpread],
+      ["#readerComicDir [data-comic-dir]", "data-comic-dir", setComicDir],
       ["#readerComicCover [data-comic-cover]", "data-comic-cover", setComicCover],
       ["#readerComicFit [data-comic-fit]", "data-comic-fit", setComicFit]
     ];
@@ -1851,11 +2973,47 @@
       comicHost.addEventListener("click", onComicClick);
       comicHost.addEventListener("touchstart", onComicTouchStart, { passive: true });
       comicHost.addEventListener("touchend", onComicTouchEnd, { passive: true });
+      comicHost.addEventListener("scroll", onStripScroll, { passive: true });
     }
-    // Rotating a phone can change how many pages fit, so the comic re-lays
-    // itself out; nothing else in the reader needs to hear about a resize.
-    window.addEventListener("resize", onComicResize, { passive: true });
-    window.addEventListener("orientationchange", onComicResize, { passive: true });
+    // Rotating a phone or opening the panel can change how many pages fit.
+    window.addEventListener("resize", onResize, { passive: true });
+    window.addEventListener("orientationchange", onResize, { passive: true });
+
+    var pdfHost = $id("readerPdf");
+    pdfHost.addEventListener("wheel", onPdfWheel, { passive: false });
+    pdfHost.addEventListener("touchstart", onPdfTouch, { passive: true });
+    pdfHost.addEventListener("touchmove", onPdfTouch, { passive: false });
+    pdfHost.addEventListener("touchend", onPdfTouch, { passive: true });
+    pdfHost.addEventListener("click", onPdfClick);
+
+    var line = $id("readerSeek");
+    line.addEventListener("input", onSeekInput);
+    line.addEventListener("change", onSeekDone);
+
+    // Beside the column of a scrolled book the wheel scrolls it, too.
+    $id("readerStage").addEventListener("wheel", function (ev) {
+      var area = scroller();
+      if (area && !area.contains(ev.target) && !ev.ctrlKey) area.scrollTop += ev.deltaY;
+    }, { passive: true });
+
+    $id("readerFullscreen").hidden = !(document.fullscreenEnabled || document.webkitFullscreenEnabled);
+
+    window.MFReaderText.setupSearch(_search);
+    window.MFReaderNotes.setup({
+      rendition: function () { return _saveTimer ? _rendition : null; },
+      title: function () { return _title; },
+      toast: showNote,
+      copy: copyText,
+      go: function (cfi) { leavePanel(); return jumpEpub(cfi); },
+      describe: function (contents, range) {
+        var percent = _percent;
+        if (locationsReady()) {
+          percent = _book.locations.percentageFromCfi(contents.cfiFromRange(range).toString()) * 100;
+        }
+        return { chapter: chapterName(contents.sectionIndex, contents.document, range.startContainer),
+                 percent: percent };
+      }
+    });
 
     var overlay = $id("readerOverlay");
     if (overlay) {
@@ -1864,8 +3022,7 @@
         // dismisses an open panel, because that is what the reader means by
         // "somewhere else".
         if (ev.target === overlay) { closeReader(); return; }
-        var sheet = $id("readerSheet");
-        if (sheet && !sheet.hidden && !sheet.contains(ev.target)) toggleSheet(false);
+        if (!ev.target.closest(".mfr-sheet, .mfr-pop, .mfr-toc, .mfr-foot, .mfr-head")) closePanels();
       });
       ["mousemove", "pointerdown", "wheel"].forEach(function (evt) {
         overlay.addEventListener(evt, wakeChrome, { passive: true });
@@ -1877,8 +3034,19 @@
     stopSaveTimer();
     stopConvertPolling();
     if (_idleTimer) { clearTimeout(_idleTimer); _idleTimer = null; }
+    window.MFReaderNotes.reset();
+    window.MFReaderText.resetSearch();
+    forgetPlace();
     _tocEntries = [];
+    _tocAt = -1;
     _tocScanned = false;
+    _turn = null; _turning = false;
+    _seeking = false;
+    $id("readerSeekLabel").hidden = true;
+    $id("readerTimeLeft").textContent = "";
+    _anchor = ""; _anchorHeld = false;
+    clearTimeout(_pdfPaintTimer);
+    _pdfFirst = null; _pdfHit = null; _pinch = null;
     _bookmarks = [];
     _chapterLabel = "";
     toggleSheet(false);
@@ -1900,8 +3068,10 @@
     var epubHost = $id("readerEpub");
     if (epubHost) { epubHost.innerHTML = ""; epubHost.hidden = true; }
     _comicPages = []; _comicCount = 0; _comicPage = 0; _comicPath = "";
-    _comicPreload = {}; _comicTouch = null; _comicSwipeAt = 0;
-    if (_comicResizeTimer) { clearTimeout(_comicResizeTimer); _comicResizeTimer = null; }
+    Object.keys(_comicPreload).forEach(dropPreload);
+    _comicTouch = null; _comicSwipeAt = 0;
+    _comicRtl = false; _comicStrip = false; _onlineNear = {};
+    if (_resizeTimer) { clearTimeout(_resizeTimer); _resizeTimer = null; }
     var comicHost = $id("readerComic");
     if (comicHost) {
       comicHost.innerHTML = ""; comicHost.hidden = true;
@@ -1909,8 +3079,6 @@
     }
     var chapters = $id("readerChapters");
     if (chapters) chapters.innerHTML = "";
-    var chaptersHead = $id("readerChaptersHead");
-    if (chaptersHead) chaptersHead.hidden = true;
     renderBookmarks();
     syncMarkState();
     toggleToc(false);
@@ -1920,35 +3088,54 @@
   /**
    * Open a book in the overlay.
    *   path     absolute path of the file, as the library reported it
-   *   ext      "pdf" | "epub" | ...
+   *   ext      "pdf" | "epub" | ... or "online", with a chapter URL as path
    *   title    shown in the header
    *   bookKey  grouping key -- the position is stored against this, not the
    *            file, so switching format keeps your place
+   *   chapters optional [{path, ext, title, key}] in reading order: what comes
+   *            after the last page and before the first (comics and PDFs)
    */
-  window.openReader = function (path, ext, title, bookKey) {
+  window.openReader = function (path, ext, title, bookKey, chapters) {
+    _comicPick = "";
+    openBook(path, ext, title, bookKey, chapters, "");
+  };
+
+  function setTitle(title) {
+    _title = title;
+    var titleEl = $id("readerTitle");
+    if (titleEl) titleEl.textContent = _title;
+  }
+
+  function openBook(path, ext, title, bookKey, chapters, entered) {
     ext = String(ext || "").toLowerCase().replace(/^\./, "");
     loadPrefs();
     bindOnce();
     reset();
 
     _kind = ext === "pdf" ? "pdf"
-      : (COMIC_EXTS.indexOf(ext) !== -1 ? "comic" : "epub");
-    _title = title || "";
+      : (ext === "online" || COMIC_EXTS.indexOf(ext) !== -1 ? "comic" : "epub");
+    _path = path;
+    _online = ext === "online";
+    _chapters = chapters || [];
+    _entered = entered;
     _bookKey = bookKey || path;
+    if (!_open) _opener = document.activeElement;
     _open = true;
     var seq = ++_openSeq;
 
     var overlay = $id("readerOverlay");
     overlay.style.display = "flex";
+    $id("readerShell").focus({ preventScroll: true });
     document.body.classList.add("reader-open");
-    var titleEl = $id("readerTitle");
-    if (titleEl) titleEl.textContent = _title;
+    setTitle(title || "");
     applyTheme();
     applyLayout();
     syncSheet();
     wakeChrome();
     loadBookmarks();
+    if (_kind === "epub") window.MFReaderNotes.load(_bookKey);
     applyModeVisibility();
+    updateProgressUi();          // not the page number of the book before
 
     if (_kind === "comic") {
       // The listing, the pages and the failure states all live behind the
@@ -1956,7 +3143,7 @@
       // except the download link on a dead end.
       loadPosition(_bookKey).then(function (pos) {
         if (!_open || seq !== _openSeq) return;
-        openComic(path, parseInt(pos.location, 10) || 1);
+        openComic(path, startPageFrom(pos));
       });
       return;
     }
@@ -1986,10 +3173,10 @@
     }
     loadPosition(_bookKey).then(function (pos) {
       if (!_open || seq !== _openSeq) return;
-      if (_kind === "pdf") openPdf(url, parseInt(pos.location, 10) || 1);
-      else openEpub(url, pos.location || "");
+      if (_kind === "pdf") openPdf(url, startPageFrom(pos));
+      else openEpub(url, pos);
     });
-  };
+  }
 
   // ---- MOBI / AZW3 / AZW: convert on the server, then read the EPUB ----
 
@@ -2042,7 +3229,7 @@
             loadPosition(_bookKey).then(function (pos) {
               if (!_open || seq !== _openSeq) return;
               openEpub("/api/library/book/converted/" + encodeURIComponent(res.key) + ".epub",
-                       pos.location || "");
+                       pos);
             });
             return;
           }
@@ -2059,7 +3246,7 @@
   }
 
   window.closeReader = function () {
-    if (!_open) return;
+    if (!_open || !window.MFReaderNotes.release(window.closeReader)) return;
     savePosition();
     _open = false;
     reset();
@@ -2068,6 +3255,8 @@
     var shell = $id("readerShell");
     if (shell) shell.classList.remove("is-idle");
     document.body.classList.remove("reader-open");
+    if (_opener && _opener.isConnected) _opener.focus({ preventScroll: true });
+    _opener = null;
     if (document.fullscreenElement && document.exitFullscreen) {
       document.exitFullscreen().catch(function () {});
     }
@@ -2075,7 +3264,7 @@
 
   // Namespaced surface for modules, mirroring window.MFPlayer.
   window.MFReader = {
-    open: function (o) { window.openReader(o.path, o.ext, o.title, o.bookKey); },
+    open: function (o) { window.openReader(o.path, o.ext, o.title, o.bookKey, o.chapters); },
     close: function () { window.closeReader(); },
     isOpen: function () { return _open; },
     // Everything a module needs to say "you are on page 40 of Dune" without

@@ -21,6 +21,11 @@ from ..markdown_utils import render_markdown
 from flask import jsonify
 from flask import render_template
 from flask import request
+from flask import session
+
+
+def _uid():
+    return session.get("user_id") or 0  # 0: the no-auth pseudo-user
 
 
 def _format_devinfo_timestamp(raw):
@@ -88,7 +93,7 @@ def _posts_with_rendered_html():
             # can accidentally reach for the unchecked one.
             "release_url": _safe_release_url(post.get("release_url")),
         }
-        for post in get_devinfo_posts()
+        for post in get_devinfo_posts(_uid())
     ]
 
 
@@ -126,25 +131,24 @@ def register_devinfos_routes(app):
         also rendered every post's Markdown and shipped all of it.
         """
         if request.args.get("posts") == "0":
-            return jsonify({"count": get_devinfo_count()})
+            return jsonify({"count": get_devinfo_count(_uid())})
         return jsonify({
-            "count": get_devinfo_count(),
+            "count": get_devinfo_count(_uid()),
             "posts": _posts_with_rendered_html(),
         })
 
     @app.route("/api/devinfos/<post_id>/read", methods=["POST"])
     def api_devinfos_mark_read(post_id):
-        """Mark one Dev Info post as read.
+        """Mark one Dev Info post as read for the account that asks.
 
-        Read state is instance-wide (see db.mark_devinfo_read()), matching
-        the rest of this feature -- the underlying feed itself has no
-        per-user concept either. Returns the updated unread count so the
-        caller (static/devinfos.js) can update the sidebar badge immediately
-        instead of waiting for its next 60s poll.
+        Used by the "mark as read" button, the banner's close button and the
+        "important" dialog, so all three mean the same thing. Returns the
+        updated unread count so the caller (static/devinfos.js) can update the
+        sidebar badge immediately instead of waiting for its next 60s poll.
 
         Route: POST /api/devinfos/<post_id>/read.
         """
-        existed = mark_devinfo_read(post_id)
+        existed = mark_devinfo_read(post_id, _uid())
         if not existed:
             return jsonify({"error": "unknown post id"}), 404
-        return jsonify({"ok": True, "count": get_devinfo_count()})
+        return jsonify({"ok": True, "count": get_devinfo_count(_uid())})

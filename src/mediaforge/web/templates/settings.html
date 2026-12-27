@@ -887,6 +887,16 @@
                  onchange="saveDefaultPathMediaKinds(this)" />
           <span>{{ _('eBooks') }}</span>
         </label>
+        <label class="settings-checkbox-row" for="defaultPathKindManga">
+          <input type="checkbox" class="chb-main" id="defaultPathKindManga" data-media-kind="manga"
+                 onchange="saveDefaultPathMediaKinds(this)" />
+          <span>{{ _('Manga') }}</span>
+        </label>
+        <label class="settings-checkbox-row" for="defaultPathKindComic">
+          <input type="checkbox" class="chb-main" id="defaultPathKindComic" data-media-kind="comic"
+                 onchange="saveDefaultPathMediaKinds(this)" />
+          <span>{{ _('Comics') }}</span>
+        </label>
       </div>
       <div class="settings-hint">{{ _('Which libraries the default download path feeds. At least one has to stay selected.') }}</div>
 

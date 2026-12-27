@@ -29,6 +29,7 @@ import time
 from ..logger import get_logger
 from . import db as _db
 from .db import get_db, get_setting, is_sensitive_key
+from .language_groups import group_id_for, group_ref, is_group_ref
 
 logger = get_logger(__name__)
 
@@ -56,7 +57,8 @@ BACKUP_CATEGORIES: dict = {
     "history":        {"kind": "tables", "default": True,
                        "tables": ["download_history"]},
     "watch_progress": {"kind": "tables", "default": True,
-                       "tables": ["watch_progress"]},
+                       "tables": ["watch_progress", "reading_progress",
+                                  "reading_bookmarks", "reading_highlights"]},
     "custom_paths":   {"kind": "tables", "default": True,
                        "tables": ["custom_paths"]},
     "language_groups": {"kind": "tables", "default": True,
@@ -72,6 +74,35 @@ BACKUP_CATEGORIES: dict = {
                        "tables": ["push_subscriptions"]},
 }
 
+# Columns that hold the id of a row in another table. Ids are only meaningful
+# inside one installation, so a merge translates them. "language" is a label,
+# or "group:<id>" for a language group. Declared foreign keys are followed too.
+_ID_REFERENCES = {
+    "user_id": "users",
+    "custom_path_id": "custom_paths",
+    "movie_custom_path_id": "custom_paths",
+    "language": "language_groups",
+}
+_QUEUE_REFERENCES = {
+    "encoding_queue": "queue_item_id",
+    "upscale_queue": "queue_item_id",
+    "download_history": "queue_id",
+}
+
+# What identifies a referenced row in any installation. Exported along with
+# tables that refer to them, so a partial backup stays resolvable.
+_REFERENCED_BY = {
+    "users": ["username"],
+    "custom_paths": ["path"],
+    "language_groups": ["name", "languages"],
+}
+# Referenced tables come first: the rows that point to them need the new ids.
+_MERGE_FIRST = [*_REFERENCED_BY, "download_queue"]
+
+# Per-account rows without an enforced foreign key (same list as delete_user()).
+_PER_USER_TABLES = ("user_ui_prefs", "user_group_members", "user_notification_prefs",
+                    "push_subscriptions", "seerr_hidden", "devinfo_user_read")
+
 # Categories registered at runtime by third-party modules (see
 # register_backup_category). Kept separate from the frozen core catalog above so
 # a module can add its own tables to the backup without a core release.
@@ -86,6 +117,10 @@ def register_backup_category(category_id: str, tables, default: bool = False) ->
     ``category_id`` must be unique (a core id or an already-registered one is
     rejected). ``tables`` is the list of table names to export/import for this
     category. Returns True if newly registered.
+
+    A merge gives rows with an INTEGER PRIMARY KEY a new id. ``user_id``,
+    ``custom_path_id`` and declared FOREIGN KEYs follow along; for the latter
+    list the referenced table first.
 
     Example (from a module's setup):
         from mediaforge.web.backup import register_backup_category
@@ -219,11 +254,9 @@ def _table_exists(conn, table: str) -> bool:
     ).fetchone() is not None
 
 
-def _collect_table(conn, table: str):
+def _collect_table(conn, table: str, columns: str = "*"):
     """Return all rows of *table* as a list of JSON-safe dicts."""
-    if not _table_exists(conn, table):
-        return []
-    rows = conn.execute(f"SELECT * FROM {table}").fetchall()  # noqa: S608 - fixed names
+    rows = conn.execute(f"SELECT {columns} FROM {table}").fetchall()  # noqa: S608 - fixed names
     return [{k: _encode_value(r[k]) for k in r.keys()} for r in rows]
 
 
@@ -273,6 +306,7 @@ def export_backup(categories, password: str, allow_no_password: bool = False) ->
 
     data: dict = {}
     secrets: dict = {}
+    referenced: set = set()
 
     conn = get_db()
     try:
@@ -285,9 +319,19 @@ def export_backup(categories, password: str, allow_no_password: bool = False) ->
                 data["settings"] = plain if not no_password else {**plain, **secret}
                 if not no_password:
                     secrets.update(secret)
+                referenced.update(("custom_paths", "language_groups"))
             else:
                 for tbl in meta["tables"]:
-                    data[tbl] = _collect_table(conn, tbl)
+                    # A missing table stays out of the file: an empty list
+                    # would tell a "replace" import to clear it.
+                    if _table_exists(conn, tbl):
+                        data[tbl] = _collect_table(conn, tbl)
+                        referenced.update(_references(conn, tbl).values())
+        references = {
+            tbl: _collect_table(conn, tbl, ", ".join(["id", *key]))
+            for tbl, key in _REFERENCED_BY.items()
+            if tbl in referenced and tbl not in data and _table_exists(conn, tbl)
+        }
     finally:
         conn.close()
 
@@ -299,6 +343,7 @@ def export_backup(categories, password: str, allow_no_password: bool = False) ->
         "categories": selected,
         "encrypted": not no_password,
         "data": data,
+        "references": references,
     }
     if not no_password:
         salt = os.urandom(16)
@@ -367,15 +412,16 @@ def preview_backup(file_bytes: bytes, password: str) -> dict:
 def import_backup(file_bytes: bytes, password: str, categories, mode: str = "merge") -> dict:
     """Restore selected *categories* from a backup.
 
-    ``mode`` is ``"merge"`` (INSERT OR REPLACE per row; settings overwrite
-    existing keys) or ``"replace"`` (DELETE the category's tables first). All
-    writes happen in a single transaction; any error rolls the whole import
-    back.
+    ``mode`` is ``"merge"`` (rows are matched by what identifies them, never by
+    id, see _merge_table(); settings overwrite existing keys) or ``"replace"``
+    (restores this instance including its ids, clearing each table the backup
+    contains first). All writes happen in a single transaction; any error rolls
+    the whole import back, and so does ending up without an administrator.
 
     That promise used to be false: _restore_settings() went through
     db.set_setting(), which fetches the same request-cached connection and
     commits per key -- ending the transaction opened here. In "replace" mode
-    _restore_table() had already run its DELETE FROM, so a failure afterwards
+    _replace_table() had already run its DELETE FROM, so a failure afterwards
     reached rollback() with nothing left to roll back and the user's data was
     gone. Settings are now written with direct INSERTs on *this* connection, and
     the setting listeners fire only after the outer commit succeeded.
@@ -402,22 +448,43 @@ def import_backup(file_bytes: bytes, password: str, categories, mode: str = "mer
     if not selected:
         raise BackupError("no matching categories to import")
 
-    report: dict = {}
     applied_settings: list = []
     conn = get_db()
     try:
         conn.execute("BEGIN")
-        for cid in selected:
-            meta = catalog[cid]
-            if meta["kind"] == "settings":
-                applied = _restore_settings(conn, data.get("settings", {}), secrets)
-                applied_settings.extend(applied)
-                report[cid] = len(applied)
+        accounts = _accounts(conn)
+        tables = [(cid, tbl) for cid in selected if catalog[cid]["kind"] != "settings"
+                  for tbl in catalog[cid]["tables"] if tbl in data]
+        report = {cid: 0 for cid in selected}
+        # {table: {id in the backup: id here}}. 0 is the pseudo-user of
+        # instances without a login, not an account.
+        id_maps: dict = {"users": {0: 0}}
+        if mode == "merge":
+            tables.sort(key=lambda item: _MERGE_FIRST.index(item[1])
+                        if item[1] in _MERGE_FIRST else len(_MERGE_FIRST))
+            known = {**env.get("references", {}), **data}
+            for tbl in _REFERENCED_BY:
+                if tbl in known and tbl not in {t for _cid, t in tables}:
+                    _merge_table(conn, tbl, known[tbl], id_maps, write=False)
+        for cid, tbl in tables:
+            if mode == "merge":
+                report[cid] += _merge_table(conn, tbl, data[tbl], id_maps)
             else:
-                total = 0
-                for tbl in meta["tables"]:
-                    total += _restore_table(conn, tbl, data.get(tbl, []), mode)
-                report[cid] = total
+                report[cid] += _replace_table(conn, tbl, data[tbl])
+
+        if "settings" in selected:
+            plain = data.get("settings", {})
+            if mode == "merge":
+                plain = _localize_settings(plain, id_maps)
+            applied_settings = _restore_settings(conn, plain, secrets)
+            report["settings"] = len(applied_settings)
+
+        if mode == "replace":
+            _drop_stale_account_rows(conn, accounts, {tbl for _cid, tbl in tables})
+        if any(role == "admin" for _name, role in accounts.values()) and not any(
+                role == "admin" for _name, role in _accounts(conn).values()):
+            raise BackupError("the backup contains no administrator account, "
+                              "nothing was imported")
         conn.commit()
     except Exception:
         conn.rollback()
@@ -482,8 +549,8 @@ def _restore_settings(conn, plain: dict, secrets: dict) -> list:
     return applied
 
 
-def _restore_table(conn, table: str, rows, mode: str) -> int:
-    """Insert *rows* into *table*, keeping only columns that exist locally.
+def _replace_table(conn, table: str, rows) -> int:
+    """Replace the content of *table*, keeping only columns that exist locally.
 
     Table names come exclusively from the fixed ``BACKUP_CATEGORIES`` catalog,
     so interpolating them into SQL is safe.
@@ -492,8 +559,7 @@ def _restore_table(conn, table: str, rows, mode: str) -> int:
         return 0
 
     existing_cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
-    if mode == "replace":
-        conn.execute(f"DELETE FROM {table}")
+    conn.execute(f"DELETE FROM {table}")
 
     inserted = 0
     for row in rows:
@@ -509,6 +575,185 @@ def _restore_table(conn, table: str, rows, mode: str) -> int:
         )
         inserted += 1
     return inserted
+
+
+def _accounts(conn) -> dict:
+    """``{id: (username, role)}`` of every account, {} without a users table."""
+    if not _table_exists(conn, "users"):
+        return {}
+    return {r["id"]: (r["username"], r["role"])
+            for r in conn.execute("SELECT id, username, role FROM users").fetchall()}
+
+
+def _drop_stale_account_rows(conn, before: dict, restored: set) -> None:
+    """Drop what belonged to an account whose id is now free or someone else's.
+
+    Otherwise that person would inherit its groups and preferences.
+    """
+    now = _accounts(conn)
+    for uid, (username, _role) in before.items():
+        if now.get(uid, ("",))[0] == username:
+            continue
+        for tbl in _PER_USER_TABLES:
+            if tbl not in restored and _table_exists(conn, tbl):
+                conn.execute(f"DELETE FROM {tbl} WHERE user_id = ?", (uid,))
+
+
+def _references(conn, table: str) -> dict:
+    """``{column: referenced table}`` for the id columns of *table*."""
+    refs = {r["from"]: r["table"]
+            for r in conn.execute(f"PRAGMA foreign_key_list({table})").fetchall()
+            if r["to"] in (None, "id")}
+    for r in conn.execute(f"PRAGMA table_info({table})").fetchall():
+        if r["name"] in _ID_REFERENCES:
+            refs[r["name"]] = _ID_REFERENCES[r["name"]]
+    if table in _QUEUE_REFERENCES:
+        refs[_QUEUE_REFERENCES[table]] = "download_queue"
+    return refs
+
+
+def _natural_key(conn, table: str) -> list:
+    """The columns that identify a row of *table* in any installation, or []."""
+    if table in _REFERENCED_BY:
+        return _REFERENCED_BY[table]
+    for index in conn.execute(f"PRAGMA index_list({table})").fetchall():
+        if index["unique"] and not index["partial"]:
+            cols = [r["name"] for r in
+                    conn.execute(f"PRAGMA index_info({index['name']})").fetchall()]
+            if None not in cols:
+                return cols
+    return []
+
+
+def _localize_group(value, id_maps: dict):
+    """Translate a "group:<id>" reference; any other value is returned as is.
+
+    An unknown group becomes id 0, which reads like a deleted group everywhere.
+    """
+    if not is_group_ref(value):
+        return value
+    return group_ref(id_maps.get("language_groups", {}).get(group_id_for(value), 0))
+
+
+def _localize_row(values: dict, refs: dict, id_maps: dict) -> bool:
+    """Translate the id columns of a backup row in place.
+
+    Returns False if its account is unknown here -- such a row must not be
+    imported, it would end up with whoever has that id. Any other reference
+    that cannot be resolved is left out.
+    """
+    for col, parent in refs.items():
+        if values.get(col) is None:
+            continue
+        if col == "language":
+            values[col] = _localize_group(values[col], id_maps)
+            continue
+        local = id_maps.get(parent, {}).get(values[col])
+        if local is not None:
+            values[col] = local
+        elif parent == "users":
+            return False
+        else:
+            del values[col]
+    return True
+
+
+def _localize_settings(plain: dict, id_maps: dict) -> dict:
+    """Translate the settings that store a custom path or language group id.
+
+    One that points to something unknown here is left out, so the local value
+    stays.
+    """
+    paths = id_maps.get("custom_paths", {})
+    out = dict(plain)
+    for key in ("download_language", "sync_language"):
+        if key in out:
+            out[key] = _localize_group(out[key], id_maps)
+            if out[key] == group_ref(0):
+                del out[key]
+    default_path = str(out.get("sync_default_custom_path") or "")
+    if default_path:
+        local = paths.get(int(default_path)) if default_path.isdigit() else None
+        if local is None:
+            del out["sync_default_custom_path"]
+        else:
+            out["sync_default_custom_path"] = str(local)
+    try:
+        by_source = json.loads(out.get("seerr_auto_paths") or "{}")
+        if by_source:
+            out["seerr_auto_paths"] = json.dumps({
+                source: {kind: None if path_id is None else paths[path_id]
+                         for kind, path_id in kinds.items()}
+                for source, kinds in by_source.items()}, sort_keys=True)
+    except (TypeError, ValueError, AttributeError, KeyError):
+        del out["seerr_auto_paths"]
+    return out
+
+
+def _merge_table(conn, table: str, rows, id_maps: dict, write: bool = True) -> int:
+    """Add *rows* to *table* without touching rows that belong to someone else.
+
+    Ids in the backup are only used to look up references: a row is matched by
+    its natural key (a UNIQUE constraint, or the whole row where there is none)
+    and gets a new id if it is not here yet. A match is overwritten, except for
+    accounts and for rows another account owns. ``write=False`` only records
+    which backup id corresponds to which local one in *id_maps*.
+    """
+    if not _table_exists(conn, table):
+        return 0
+    info = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    existing_cols = {r["name"] for r in info}
+    refs = _references(conn, table)
+    key = _natural_key(conn, table)
+    pk = [r["name"] for r in info if r["pk"]]
+    row_id = pk[0] if len(pk) == 1 and any(
+        r["name"] == pk[0] and r["type"].upper() == "INTEGER" for r in info) else None
+    if row_id in refs:                      # one row per account, not a row number
+        key, row_id = [row_id], None
+    id_map = id_maps.setdefault(table, {})
+
+    changed = skipped = 0
+    for row in rows:
+        values = {c: _decode_value(v) for c, v in row.items() if c in existing_cols}
+        backup_id = values.pop(row_id, None)
+        if not _localize_row(values, refs, id_maps):
+            skipped += 1
+            continue
+        if not values:
+            continue
+
+        match_cols = (key or [c for c in values if c not in refs or c == "language"]
+                      or list(values))
+        where = " AND ".join(f"{c} IS ?" for c in match_cols)
+        match = [values.get(c) for c in match_cols]
+        found = conn.execute(
+            f"SELECT {row_id or 1} FROM {table} WHERE {where}", match).fetchone()
+        local_id = found[0] if found else None
+        if write and found and key and table != "users":
+            owner = [c for c in ("user_id", "username", "added_by")
+                     if c in values and c not in key]
+            cols = [c for c in values if c not in key]
+            if cols:
+                changed += conn.execute(
+                    f"UPDATE {table} SET " + ", ".join(f"{c} = ?" for c in cols)
+                    + f" WHERE {where}" + "".join(f" AND {c} IS ?" for c in owner),
+                    [values[c] for c in cols] + match + [values[c] for c in owner],
+                ).rowcount
+        elif write and not found:
+            cur = conn.execute(
+                f"INSERT OR IGNORE INTO {table} ({', '.join(values)}) "
+                f"VALUES ({', '.join('?' for _ in values)})", list(values.values()))
+            if not cur.rowcount:
+                skipped += 1
+                continue
+            local_id = cur.lastrowid
+            changed += 1
+        if backup_id is not None and local_id is not None:
+            id_map[backup_id] = local_id
+    if skipped and write:
+        logger.warning("Backup merge: %d row(s) of %s skipped (unknown account or "
+                       "conflicting data)", skipped, table)
+    return changed
 
 
 def _app_version() -> str:

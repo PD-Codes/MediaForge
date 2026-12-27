@@ -4,12 +4,15 @@ Extracted from create_app as a plain route-registration function
 (no Flask blueprint: endpoint names stay bare so url_for() keeps working).
 """
 
+from ...home_feed import READING_FEED_TYPES
+from ...reading_sources import reading_source_for
 from ...search import aniwaves_search
 from ...search import hanime_search
 from ...search import megakino_search
 from ...search import nineanime_search
 from ...search import query as aniworld_query
 from ...search import query_s_to
+from ..age_gate import refuse_download
 from ..autosync_worker import _normalize_episode_filter
 from ..autosync_worker import _run_autosync_for_job
 from ..autosync_worker import request_manual_sync
@@ -198,6 +201,9 @@ def find_site_candidates(title: str, include_adult: bool = True) -> list:
             site_id = src["site_id"]
             if src.get("adult") and not adult_ok:
                 continue
+            # This looks for a series: the manga of the same name is no match.
+            if set(src.get("media_types") or ()) & set(READING_FEED_TYPES):
+                continue
             # A module may reuse a settings key it already owns instead of the
             # source_enabled_<id> convention -- pass it through, or the check
             # reads a key nothing ever writes and every such source counts as
@@ -326,6 +332,8 @@ def register_autosync_routes(app):
         pause_cfg = adaptive_pause_config()
         for job in jobs:
             job["adaptive_paused"] = _is_job_adaptive_paused(job, pause_cfg)
+            source = reading_source_for(job.get("series_url"))
+            job["reading"] = source.kind if source else ""
         return jsonify({"jobs": jobs})
     @app.route("/api/autosync", methods=["POST"])
     def api_autosync_create():
@@ -346,6 +354,9 @@ def register_autosync_routes(app):
 
         if not title or not series_url:
             return jsonify({"error": "title and series_url are required"}), 400
+        refused = refuse_download(series_url)
+        if refused:
+            return refused
         _lang_err = _language_group_error(language)
         if _lang_err:
             return jsonify({"error": _lang_err}), 400

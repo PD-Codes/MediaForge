@@ -163,11 +163,15 @@
   }
 
   // The action for an entry. Exactly one of these applies, in this order of
-  // precedence: incompatible (can't run here at all) > missing pip package >
-  // blocked by trust (admin hasn't opted in) > update available > installed >
+  // precedence: blocked by trust (admin hasn't opted in) > missing pip package >
+  // incompatible (can't run here at all) > update available > installed >
   // installable. `full` adds the explanatory second half that only fits in the
   // detail pane.
   function actionFor(m, full) {
+    if (m.blocked_by_trust) {
+      return `<span class="settings-row-desc">${
+        esc(t("Unverifizierte Module sind deaktiviert", "Unverified modules are disabled"))}</span>`;
+    }
     if (m.missing_requirements && m.missing_requirements.length) {
       // "Incompatible" was true and unhelpful. A missing pip package and an unsupported
       // MediaForge version are both "won't install", but one of them is a button away and
@@ -182,10 +186,6 @@
     }
     if (m.compat_reason) {
       return `<span class="settings-row-desc">${esc(full ? m.compat_reason : t("Inkompatibel", "Incompatible"))}</span>`;
-    }
-    if (m.blocked_by_trust) {
-      return `<span class="settings-row-desc">${
-        esc(t("Unverifizierte Module sind deaktiviert", "Unverified modules are disabled"))}</span>`;
     }
     if (m.update_available) {
       return `<button class="btn btn-primary store-install-btn" data-id="${esc(m.id)}">${

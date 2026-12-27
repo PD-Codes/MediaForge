@@ -29,16 +29,21 @@
   // ── Init ────────────────────────────────────────────────
   document.addEventListener('DOMContentLoaded', function () {
     var page = document.querySelector('.sp-page'); if (!page) return;
+    // Room behind ?invite=<code>, resolved by the server; empty for a dead code.
     var invite = (page.dataset.inviteRoom || '').trim();
+    S.inviteCode = new URLSearchParams(location.search).get('invite') || '';
     fetch('/api/syncplay/config').then(function (r) { return r.json(); }).then(function (c) {
       if (!c.enabled) { toast(tt('SyncPlay ist deaktiviert', 'SyncPlay is disabled')); return; }
       var urlRoom = new URLSearchParams(location.search).get('room') || '';
-      if ($('spRoomInput')) $('spRoomInput').value = (invite || urlRoom || '').trim();
+      var target = (invite || urlRoom).trim();
+      if ($('spRoomInput')) $('spRoomInput').value = target;
       if ($('spNameInput')) $('spNameInput').value = (c.username || '').trim();
       S.canManage = !!c.can_manage;
-      if (invite || urlRoom) { if ($('spLobbyTitle')) $('spLobbyTitle').textContent = tt('Einem Raum beitreten', 'Join a room'); if ($('spPwField')) $('spPwField').hidden = false; }
+      if (c.is_guest && !(invite && S.inviteCode) && $('spLobbyHint')) $('spLobbyHint').textContent = _inviteNeeded();
+      if (target) { if ($('spLobbyTitle')) $('spLobbyTitle').textContent = tt('Einem Raum beitreten', 'Join a room'); if ($('spPwField')) $('spPwField').hidden = false; }
       var saved = _loadSession();
-      if (!(invite || urlRoom) && saved && saved.token) {
+      // A link to the room we were in is a reload, not a new join.
+      if (saved && saved.token && (!target || target === saved.room)) {
         _tryResume(saved.token, function () {});
       }
       _startRoomsPoll();   // self-gates on S.token, so it idles while in a room
@@ -53,16 +58,18 @@
   });
 
   // ── Join / leave ────────────────────────────────────────
+  function _inviteNeeded() { return tt('Zum Mitschauen ohne Konto brauchst du einen gültigen Einladungslink vom Host.', 'To watch without an account you need a valid invitation link from the host.'); }
   S.join = function () {
     var room = ($('spRoomInput').value || '').trim();
     var name = ($('spNameInput').value || '').trim();
     var pw = ($('spPwInput') && $('spPwInput').value || '').trim();
     if (!room) { toast(tt('Bitte Raumnamen eingeben', 'Please enter a room name')); return; }
     if (!name) { toast(tt('Bitte gib einen Namen ein', 'Please enter a name')); $('spNameInput').focus(); return; }
-    post('/api/syncplay/join', { room: room, username: name, password: pw })
+    post('/api/syncplay/join', { room: room, username: name, password: pw, code: S.inviteCode })
       .then(function (r) { return r.json(); }).then(function (d) {
         if (!d) return;
         if (d.error) {
+          if (d.code === 'invite_required') { toast(_inviteNeeded()); return; }
           if (/passwort|password/i.test(d.error) && $('spPwField')) { $('spPwField').hidden = false; $('spPwInput').focus(); }
           toast(d.error); return;
         }
@@ -127,7 +134,7 @@
   // ── Inbound events ──────────────────────────────────────
   function _handle(ev) {
     switch (ev.type) {
-      case 'members': _renderMembers(ev.members); _applyRoomFlags(ev); break;
+      case 'members': _renderMembers(ev.members); _renderHost(_hostOf(ev.members)); _applyRoomFlags(ev); break;
       case 'chat':    _appendChat(ev.message); break;
       case 'left':    _appendChat({ system: true, text: ev.name + ' ' + tt('hat den Raum verlassen', 'left the room') }); break;
       case 'play':    _applyRemote('play', ev.position); break;
@@ -191,7 +198,8 @@
   }
 
   // ── Members ─────────────────────────────────────────────
-  function _renderHost(host) { $('spRoomHost').textContent = host ? (tt('Host: ', 'Host: ') + host) : ''; }
+  function _hostOf(list) { var h = (list || []).find(function (m) { return m.is_host; }); return h ? h.name : null; }
+  function _renderHost(host) { $('spRoomHost').textContent = host ? (tt('Host: ', 'Host: ') + host) : tt('Kein Host im Raum', 'No host in the room'); }
 
   function _deviceIcon(d) { return d === 'Phone' ? '📱' : d === 'Tablet' ? '🖥' : '💻'; }
 
@@ -209,7 +217,7 @@
       var mod = '';
       if (S.isHost && m.name !== S.you) {
         mod = '<span class="sp-mod">' +
-          '<button title="' + tt('Host machen', 'Make host') + '" data-act="host">★</button>' +
+          (m.is_guest ? '' : '<button title="' + tt('Host machen', 'Make host') + '" data-act="host">★</button>') +
           '<button title="' + tt('Kick', 'Kick') + '" data-act="kick">⏏</button>' +
           '<button title="' + tt('Sperren', 'Ban') + '" data-act="ban">⛔</button>' +
           '</span>';
@@ -274,10 +282,19 @@
 
   // ── Invite (link + native share, QR if lib present) ─────
   S.openInvite = function () {
-    var url = location.origin + '/syncplay?room=' + encodeURIComponent(S.room);
-    if ($('spInviteLink')) $('spInviteLink').value = url;
-    _renderQr(url);
-    $('spInvite').hidden = false;
+    if (!S.isHost) { toast(tt('Nur der Host kann einladen', 'Only the host can invite')); return; }
+    // Reuse a live link: the server caps how many a room may have at once.
+    fetch('/api/syncplay/invites?token=' + encodeURIComponent(S.token))
+      .then(function (r) { return r.json(); }).then(function (d) {
+        var live = (d.invites || []).find(function (i) { return i.uses_left === null && i.expires_at - Date.now() / 1000 > 6 * 3600; });
+        return live || post('/api/syncplay/invite', { token: S.token }).then(function (r) { return r.json(); });
+      }).then(function (inv) {
+        if (!inv.code) { toast(inv.error || tt('Einladung konnte nicht erstellt werden', 'Could not create the invitation')); return; }
+        var url = location.origin + '/syncplay?invite=' + encodeURIComponent(inv.code);
+        if ($('spInviteLink')) $('spInviteLink').value = url;
+        _renderQr(url);
+        $('spInvite').hidden = false;
+      }).catch(function () { toast(tt('Einladung konnte nicht erstellt werden', 'Could not create the invitation')); });
   };
   S.closeInvite = function () { $('spInvite').hidden = true; };
   S.copyInvite = function () {
@@ -724,6 +741,7 @@
   function _showCountdown(ev) {
     _clearCountdown();
     var media = ev.media, secs = ev.countdown || 10;
+    _renderMedia(media);  // the room has switched already, even if somebody cancels
     S.serverPos = 0; S.serverPaused = true; S.serverAt = Date.now();
     var box = document.createElement('div'); box.className = 'sp-countdown'; box.id = 'spCountdown';
     box.innerHTML = '<div class="sp-countdown-label">' + tt('Nächste Folge', 'Up next') + '</div>' +

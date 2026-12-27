@@ -6,7 +6,9 @@ Merged from: test_home_feed_smoke.py, test_home_panels_smoke.py, test_home_extra
 
 import pytest
 from pathlib import Path
+import re
 import sys
+import types
 
 from mediaforge.web import version_info  # noqa: E402
 
@@ -1096,6 +1098,113 @@ def test_an_unlinked_id_is_refused_before_it_reaches_a_url(monkeypatch):
     assert mediaplayer.watch_stats("someone-else", 0) == {"available": False}
 
 
+@pytest.fixture()
+def media_server(app, users, monkeypatch):
+    """A Jellyfin with two people; records whose data is requested."""
+    from mediaforge.web import db, mediaplayer, recommend
+    from mediaforge.web.routes import browse
+
+    asked = []
+    # "For you" only works with a TMDB key; without one it reads no history.
+    real_setting = db.get_setting
+    monkeypatch.setattr(db, "get_setting", lambda key, *args: (
+        "key" if key == "cineinfo_tmdb_api_key" else real_setting(key, *args)))
+    monkeypatch.setattr(recommend, "_schedule_recommendation_topup", lambda *args: None)
+
+    def _get_json(url, headers=None):
+        if url.endswith("/Users"):
+            return [{"Id": "id-anna", "Name": "Anna"}, {"Id": "id-ben", "Name": "Ben"}]
+        asked.append(url.split("/Users/")[1].split("/")[0])
+        return {"Items": [{"Id": "1", "Name": "Private", "Type": "Movie",
+                           "UserData": {"LastPlayedDate": "2026-01-01T00:00:00Z"}}]}
+
+    def _reset():
+        mediaplayer.invalidate_cache()
+        browse._FORYOU_MEMO.clear()
+        for uid in users.values():
+            db.set_user_ui_prefs(uid, {"mediaplayer_user": "", "mediaplayer_user_ok": ""},
+                                 allow_protected=True)
+
+    monkeypatch.setattr(mediaplayer, "config",
+                        lambda: {"kind": "jellyfin", "url": "http://x", "token": "t"})
+    monkeypatch.setattr(mediaplayer, "_get_json", _get_json)
+    _reset()
+    yield asked
+    _reset()
+
+
+def _history_requests(client, asked):
+    """Call everything that reads a media-server history; whose was read?"""
+    from mediaforge.web import mediaplayer
+
+    mediaplayer.invalidate_cache()
+    del asked[:]
+    seen = []
+    for url in ("/api/home/wrapped", "/api/home-feed/personal", "/api/home-feed/foryou",
+                "/api/home-panel/wrapped"):
+        before = len(asked)
+        mediaplayer.invalidate_cache()
+        resp = client.get(url)
+        assert resp.status_code == 200, url
+        seen.append(asked[-1] if len(asked) > before else "")
+    return seen
+
+
+def test_a_choice_reads_nothing_until_an_admin_approves_it(as_user, users, media_server):
+    def _choose(who):
+        assert client.post("/api/user/preferences",
+                           json={"mediaplayer_user": who}).status_code == 200
+        return client.get("/api/mediaplayer/users").get_json()
+
+    def _approve(who):
+        resp = as_user("admin").put(
+            "/admin/api/users/%d/mediaplayer" % users["user"], json={"approved": who})
+        assert resp.status_code == 200
+        row = [u for u in as_user("admin").get("/admin/api/users").get_json()["users"]
+               if u["id"] == users["user"]][0]
+        as_user("user")
+        return row["mediaplayer"]
+
+    client = as_user("user")
+    info = _choose("id-anna")
+    assert (info["linked"], info["active"]) == ("id-anna", False)
+    assert _history_requests(client, media_server) == ["", "", "", ""]
+    assert client.get("/api/home-feed/personal").get_json()["continue_source"] == "local"
+
+    # Takes effect at once, in every place, although "for you" is kept for hours.
+    assert _approve("id-anna") == {"id": "id-anna", "name": "Anna", "approved": True}
+    assert _history_requests(client, media_server) == ["id-anna"] * 4
+    assert client.get("/api/mediaplayer/users").get_json()["active"] is True
+
+    assert _choose("id-ben")["active"] is False
+    assert _approve("")["approved"] is False
+    assert _history_requests(client, media_server) == ["", "", "", ""]
+
+
+def test_an_admins_own_choice_needs_no_approval(as_user, media_server):
+    client = as_user("admin")
+    client.post("/api/user/preferences", json={"mediaplayer_user": "id-ben"})
+    assert client.get("/api/mediaplayer/users").get_json()["active"] is True
+    assert _history_requests(client, media_server) == ["id-ben"] * 4
+
+
+def test_an_account_cannot_approve_itself(app, as_user, users, media_server):
+    from mediaforge.web import db
+
+    client = as_user("user")
+    attempts = [
+        client.post("/api/user/preferences", json={"mediaplayer_user_ok": "id-anna"}),
+        client.post("/api/user/preferences",
+                    json={"mediaplayer_user": "id-anna", "mediaplayer_user_ok": "id-anna"}),
+        client.put("/admin/api/users/%d/mediaplayer" % users["user"],
+                   json={"approved": "id-anna"}),
+    ]
+    assert [r.status_code for r in attempts] == [400, 400, 403]
+    client.post("/api/home/mode", json={"mode": "x", "mediaplayer_user_ok": "id-anna"})
+    assert not db.get_user_ui_prefs(users["user"]).get("mediaplayer_user_ok")
+    assert as_user("admin").put("/admin/api/users/999999/mediaplayer",
+                                json={"approved": "id-anna"}).status_code == 400
+
 def test_artwork_proxy_refuses_anything_that_is_not_server_relative(monkeypatch):
     from mediaforge.web import mediaplayer
 
@@ -1565,3 +1674,602 @@ def test_a_tag_that_is_not_a_version_falls_back_to_an_exact_match(install):
     assert not version_info.is_release_already_installed("nightly")
     install("nightly")
     assert version_info.is_release_already_installed("nightly")
+
+
+# --- who still gets to see which post -------------------------------------
+
+def _post(post_id, kind, created="2126-01-01T10:00:00+00:00", **extra):
+    """A feed post, by default published after the test accounts were created."""
+    return {"id": post_id, "title": post_id, "body": "text", "type": kind,
+            "remote_created_at": created, **extra}
+
+
+@pytest.fixture()
+def feed(app):
+    from mediaforge.web import db
+
+    yield db.replace_devinfo_posts
+    db.replace_devinfo_posts([])
+
+
+def _shown(as_user, role):
+    """(banner ids, modal open, unread count) of one account."""
+    client = as_user(role)
+    body = client.get("/").get_data(as_text=True)
+    return (re.findall(r'data-devinfo-id="([^"]+)" data-devinfo-type', body),
+            'id="devinfoImportantOverlay"' in body,
+            client.get("/api/devinfos/status?posts=0").json["count"])
+
+
+def test_reading_a_notice_does_not_hide_it_from_anybody_else(as_user, feed):
+    feed([_post("n1", "important")])
+    assert _shown(as_user, "user") == (["n1"], True, 1)
+    assert as_user("user").post("/api/devinfos/n1/read").json["count"] == 0
+    assert _shown(as_user, "user") == ([], False, 0)
+    assert _shown(as_user, "admin") == (["n1"], True, 1)
+
+
+@pytest.mark.parametrize("answer", [{"error": "maintenance"}, {"posts": None}, {"posts": []}])
+def test_a_feed_hiccup_does_not_bring_confirmed_notices_back(as_user, feed, monkeypatch, answer):
+    from mediaforge import config
+    from mediaforge.web import devinfos_monitor
+
+    full = {"posts": [{"uid": "n1", "title": "n1", "type": "important",
+                       "created_at": "2126-01-01T10:00:00+00:00"}]}
+    answers = [answer, full]
+    monkeypatch.setattr(config, "GLOBAL_SESSION", types.SimpleNamespace(
+        get=lambda *a, **k: types.SimpleNamespace(
+            raise_for_status=lambda: None, json=lambda: answers.pop(0))))
+    feed([_post("n1", "important")])
+    as_user("user").post("/api/devinfos/n1/read")
+    devinfos_monitor._devinfos_fetch_and_store()
+    devinfos_monitor._devinfos_fetch_and_store()
+    assert _shown(as_user, "user") == ([], False, 0)
+
+
+def test_missed_releases_are_one_banner_and_only_for_admins(as_user, feed, install):
+    install("1.7.2")
+    feed([_post("r3", "release", "2126-01-03T10:00:00+00:00", release_tag="v1.8.0"),
+          _post("r2", "release", "2126-01-02T10:00:00+00:00", release_tag="v1.7.4"),
+          _post("r1", "release", release_tag="v1.7.3")])
+    assert _shown(as_user, "user")[0] == []
+    assert _shown(as_user, "admin")[0] == ["r3"]
+    as_user("admin").post("/api/devinfos/r3/read")
+    # The older ones must not move up once the newest is dismissed.
+    assert _shown(as_user, "admin")[0] == []
+
+
+def test_old_news_is_no_news(as_user, feed):
+    """Neither for a new account nor two months after a source was down."""
+    from mediaforge.web import db
+
+    feed([_post("w1", "warning", "2020-01-01T10:00:00+00:00"),
+          _post("i1", "important", "2020-01-01T10:00:00+00:00")])
+    assert _shown(as_user, "user") == ([], False, 0)
+    conn = db.get_db()
+    conn.execute("UPDATE users SET created_at = '2019-01-01 00:00:00' WHERE username = 'test-user'")
+    conn.commit()
+    conn.close()
+    try:
+        # An old account still has to confirm the notice; the warning expired.
+        assert _shown(as_user, "user") == (["i1"], True, 2)
+    finally:
+        conn = db.get_db()
+        conn.execute("UPDATE users SET created_at = datetime('now') WHERE username = 'test-user'")
+        conn.commit()
+        conn.close()
+
+
+def test_what_the_instance_had_read_stays_read_for_existing_accounts(as_user, users, feed):
+    from mediaforge.web import db
+
+    feed([_post("n1", "important")])
+    conn = db.get_db()
+    conn.execute("CREATE TABLE devinfo_read (id TEXT PRIMARY KEY, read_at INTEGER)")
+    conn.execute("INSERT INTO devinfo_read VALUES ('n1', 1)")
+    conn.commit()
+    conn.close()
+    db.init_devinfos_db()
+    db.init_devinfos_db()       # every start runs it
+    assert _shown(as_user, "user") == ([], False, 0)
+    assert _shown(as_user, "admin") == ([], False, 0)
+
+
+def test_only_admins_get_the_link_to_the_updates(as_user, feed):
+    feed([_post("r1", "release", release_tag="v99.0.0")])
+    assert "#updates" in as_user("admin").get("/devinfos").get_data(as_text=True)
+    page = as_user("user").get("/devinfos").get_data(as_text=True)
+    assert "v99.0.0" in page and "#updates" not in page
+
+
+# ==========================================================================
+# Age limit and library scope on the classic lists and the personal rows
+# ==========================================================================
+def _limit(users, fsk):
+    from mediaforge.web import db
+    ok, err = db.set_user_ui_prefs(users["user"], {"home_max_fsk": fsk}, allow_protected=True)
+    assert ok, err
+
+
+def _rate(name, fsk, tmdb_id=1, **extra):
+    from mediaforge.web import db
+    for lang in ("de", "en"):       # whichever the test account uses
+        db.set_tmdb_cache(name + "|||DE|||" + lang,
+                          dict(extra, found=True, tmdb_id=tmdb_id, fsk=fsk))
+
+
+@pytest.fixture()
+def rated(users):
+    """A TMDB key, and a clean cache and limit afterwards."""
+    from mediaforge.web import db
+    import mediaforge.web.routes.browse as B
+    db.set_setting("cineinfo_tmdb_api_key", "k")
+    B._FORYOU_MEMO.clear()
+    yield
+    _limit(users, "")
+    db.set_setting("cineinfo_tmdb_api_key", "")
+    db.clear_tmdb_cache()
+    B._FORYOU_MEMO.clear()
+
+
+def test_the_classic_lists_obey_the_age_limit(as_user, users, stub_sources, rated):
+    client = as_user("user")
+    _rate("anime 0", "16")
+    _rate("anime 1", "6")
+
+    def _titles():
+        return [r["title"] for r in client.get("/api/new-animes").get_json()["results"]]
+
+    assert len(_titles()) == 6
+    _limit(users, "6")
+    assert _titles() == ["anime 1", "anime 2", "anime 3", "anime 4", "anime 5"]
+    # The shared cache still holds the whole list.
+    _limit(users, "")
+    assert len(_titles()) == 6
+
+
+@pytest.mark.parametrize("path", ["/api/hanime/new", "/api/hanime/trending"])
+def test_the_adult_lists_are_empty_for_a_limited_session(as_user, users, stub_sources, rated, path):
+    from mediaforge.web import db
+    client = as_user("user")
+    db.set_setting("source_enabled_hanime", "1")
+    try:
+        _limit(users, "16")
+        assert client.get(path).get_json() == {"results": []}
+        assert stub_sources == [], "nothing may be fetched either"
+        _limit(users, "")
+        assert client.get(path).get_json()["results"]
+    finally:
+        db.set_setting("source_enabled_hanime", "0")
+
+
+@pytest.fixture()
+def two_locations(users, rated):
+    """"Grim Show" (16) and "Kids Show" (6) in the default location, "Far
+    Show" (6) in a second one. Each has one episode; "Kids Show" was watched."""
+    from mediaforge.web import db
+
+    def _title(name, added):
+        return {"folder": name, "added_at": added, "total_episodes": 2,
+                "seasons": {"1": [{"episode": e, "path": "/lib/%s/%d.mkv" % (name, e)}
+                                  for e in (1, 3)]}}
+
+    far = str(db.add_custom_path("far", "/far"))
+    db.set_library_cache("default", {"titles": [_title("Grim Show", 3), _title("Kids Show", 2)]})
+    db.set_library_cache(far, {"titles": [_title("Far Show", 1), _title("Seed Show", 1)]})
+    genres = [{"name": "Drama"}]
+    _rate("Grim Show", "16", 11, genres=genres)
+    for i, name in enumerate(("Kids Show", "Far Show", "Seed Show")):
+        _rate(name, "6", 12 + i, genres=genres)
+    conn = db.get_db()
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO watch_progress "
+            "(username, file_path, position_seconds, duration_seconds, watched) "
+            "VALUES ('test-user', '/lib/Kids Show/1.mkv', 100, 100, 1)")
+        conn.commit()
+    finally:
+        conn.close()
+    yield far
+    conn = db.get_db()
+    try:
+        conn.execute("DELETE FROM watch_progress WHERE username = 'test-user'")
+        conn.execute("DELETE FROM library_cache WHERE path_key IN ('default', ?)", (far,))
+        conn.commit()
+    finally:
+        conn.close()
+    db.remove_custom_path(int(far))
+
+
+def _row_titles(client):
+    data = client.get("/api/home-feed/personal").get_json()
+    return {row: {i["title"] for i in data[row]} for row in ("library", "gaps", "because")}
+
+
+def test_personal_rows_obey_the_age_limit(as_user, users, two_locations):
+    client = as_user("user")
+    rows = _row_titles(client)
+    assert rows["library"] == rows["gaps"] == {"Grim Show", "Kids Show", "Far Show", "Seed Show"}
+    assert rows["because"] == {"Grim Show", "Far Show", "Seed Show"}
+
+    _limit(users, "6")
+    rows = _row_titles(client)
+    assert rows["library"] == rows["gaps"] == {"Kids Show", "Far Show", "Seed Show"}
+    assert rows["because"] == {"Far Show", "Seed Show"}
+
+
+def test_the_library_panel_obeys_scope_and_age_limit(as_user, users, two_locations, monkeypatch):
+    def panel():
+        data = as_user("user").get("/api/home-panel/library").get_json()
+        return {i["title"] for i in data["items"]}, data["stats"][0]["value"]
+
+    assert panel() == ({"Grim Show", "Kids Show", "Far Show", "Seed Show"}, "4")
+    monkeypatch.setattr("mediaforge.web.groups.effective_scope", lambda uid, role: ["default"])
+    assert panel() == ({"Grim Show", "Kids Show"}, "2")
+    # The badges are cached for all accounts, this one must not be.
+    as_user("admin").get("/api/home-panels")
+    _limit(users, "6")
+    assert panel() == ({"Kids Show"}, "1")
+    bar = as_user("user").get("/api/home-panels").get_json()["panels"]
+    assert [p["badge"] for p in bar if p["id"] == "library"] == [1]
+
+
+def test_the_download_panels_name_only_what_the_account_may_see(as_user, users, rated,
+                                                                monkeypatch):
+    from mediaforge.web import db
+    from mediaforge.web.routes import home_panels
+
+    rows = [("Mine", "https://aniworld.to/anime/stream/mine", "test-user"),
+            ("Grim", "https://aniworld.to/anime/stream/grim", "test-user"),
+            ("Adult", "https://hanime.tv/videos/hentai/x", "test-user"),
+            ("Theirs", "https://aniworld.to/anime/stream/theirs", "test-admin")]
+    _rate("Grim", "18")
+    # Other tests leave rows behind.
+    monkeypatch.setattr(home_panels, "PANEL_MAX_ITEMS", 10 ** 6)
+    queued = [db.add_to_queue(title, url, [url], "German Dub", "VOE", owner)
+              for title, url, owner in rows]
+    for title, url, owner in rows:
+        db.add_download_history(title, series_url=url, username=owner)
+
+    def titles(role, panel):
+        items = as_user(role).get("/api/home-panel/" + panel).get_json()["items"]
+        return {i["title"] for i in items} & {"Mine", "Grim", "Adult", "Theirs", ""}
+
+    try:
+        for panel, foreign in (("queue", {""}), ("activity", set())):
+            _limit(users, "")
+            assert titles("admin", panel) >= {"Mine", "Grim", "Adult", "Theirs"}
+            assert titles("user", panel) == {"Mine", "Grim", "Adult"} | foreign
+            _limit(users, "6")
+            assert titles("user", panel) == {"Mine"} | foreign
+    finally:
+        conn = db.get_db()
+        conn.executemany("DELETE FROM download_queue WHERE id = ?", [(i,) for i in queued])
+        conn.commit()
+        conn.close()
+
+
+def test_a_rating_outlives_the_tmdb_cache(as_user, users, two_locations, monkeypatch):
+    """The cache forgets a title after a day. The age limit must not."""
+    from mediaforge.web import db
+    from mediaforge.web.routes import stream
+
+    db.add_download_history("Grim Show", target_path="/lib/Grim Show/1.mkv")
+    db.evict_tmdb_cache(ttl=0)
+    client = as_user("user")
+    assert "Grim Show" in _row_titles(client)["library"]
+    _limit(users, "6")
+    assert "Grim Show" not in _row_titles(client)["library"]
+    with client.session_transaction() as sess:
+        session = dict(sess)
+    with client.application.test_request_context():
+        from flask import session as current
+        current.update(session)
+        assert not stream._age_permits_path("/lib/Grim Show/1.mkv")
+        assert stream._age_permits_path("/lib/Kids Show/1.mkv")
+
+
+def test_personal_rows_obey_the_library_scope(as_user, two_locations, monkeypatch):
+    client = as_user("user")
+    monkeypatch.setattr("mediaforge.web.groups.effective_scope", lambda uid, role: ["default"])
+    rows = _row_titles(client)
+    assert rows["library"] == rows["gaps"] == {"Grim Show", "Kids Show"}
+    assert rows["because"] == {"Grim Show"}
+
+
+def test_favourites_from_the_adult_source_leave_the_limited_home_page(as_user, users, rated):
+    from mediaforge.web import db
+    client = as_user("user")
+    urls = ["https://hanime.tv/videos/hentai/x", "https://aniworld.to/anime/stream/y"]
+    for url in urls:
+        db.add_favourite(url, url[-1], "", "test-user")
+    try:
+        def _urls():
+            return {f["url"] for f in client.get("/api/home-feed/personal").get_json()["watchlist"]}
+        assert _urls() == set(urls)
+        _limit(users, "6")
+        assert _urls() == {urls[1]}
+    finally:
+        for url in urls:
+            db.remove_favourite(url, "test-user")
+
+
+def test_entering_kids_mode_changes_the_suggestions_at_once(as_user, users, two_locations,
+                                                            monkeypatch):
+    """The row is memoized for six hours -- per age limit, not per account."""
+    from mediaforge.web import recommend
+    monkeypatch.setattr(recommend, "_hero_items", lambda items, key: [dict(i) for i in items])
+    recs = [{"id": 1, "title": "New Kids"}, {"id": 2, "title": "New Grim"},
+            {"id": 3, "title": "New Unknown"}]
+    _rate("Seed Show", "6", 14, recommendations=recs)
+    _rate("Grim Show", "16", 11, recommendations=[{"id": 1, "title": "New Kids"}])
+    for name in ("Kids Show", "Far Show"):
+        _rate(name, "6", len(name), recommendations=[])
+    _rate("New Kids", "0", 1)
+    _rate("New Grim", "18", 2)
+    monkeypatch.setattr(recommend, "_schedule_recommendation_topup", lambda *a: None)
+    client = as_user("user")
+
+    def _get():
+        return client.get("/api/home-feed/foryou").get_json()
+
+    before = _get()
+    assert {i["title"] for i in before["items"]} == {"New Kids", "New Grim", "New Unknown"}
+    _limit(users, "6")
+    data = _get()
+    assert [i["title"] for i in data["items"]] == [i["title"] for i in data["hero"]] == ["New Kids"]
+    # A title above the limit is not named as the reason either.
+    assert data["items"][0]["reason_seeds"] == ["Seed Show"]
+    _limit(users, "")
+    assert _get() == before
+
+
+def test_suggestions_do_not_name_titles_from_a_foreign_location(as_user, two_locations,
+                                                                monkeypatch):
+    from mediaforge.web import recommend
+    monkeypatch.setattr(recommend, "_hero_items", lambda items, key: [])
+    monkeypatch.setattr(recommend, "_schedule_recommendation_topup", lambda *a: None)
+    monkeypatch.setattr("mediaforge.web.groups.effective_scope", lambda uid, role: ["default"])
+    _rate("Far Show", "6", 13, recommendations=[{"id": 1, "title": "From Afar"}])
+    _rate("Kids Show", "6", 12, recommendations=[{"id": 2, "title": "From Here"},
+                                                 {"id": 13, "title": "Far Show"}])
+    items = as_user("user").get("/api/home-feed/foryou").get_json()["items"]
+    # "Far Show" is owned, so it is still never suggested.
+    assert [(i["title"], i["reason_seeds"]) for i in items] == [("From Here", ["Kids Show"])]
+
+
+# ==========================================================================
+# Manga and books: rows of their own, fed by modules and the reading shelves
+# ==========================================================================
+def _card(title, host="manga.test", **extra):
+    return dict({"title": title, "url": "https://%s/%s" % (host, title), "poster_url": "",
+                 "genre": ""}, **extra)
+
+
+@pytest.fixture()
+def reading_sources(stub_sources):
+    """Two manga sources and a book source; "popular" is named first on purpose."""
+    from mediaforge import home_feed as H
+    H.register_home_feed_source("m1", "mangaone", "Manga One", {
+        "popular": lambda: [_card("Pop One"), _card("Shared")],
+        "new": lambda: [_card("New One", fsk="6", poster_url="https://manga.test/c.jpg"),
+                        _card("Shared")]}, media_type="manga")
+    H.register_home_feed_source("m2", "mangatwo", "Manga Two", {
+        "new": lambda: [_card("New Two", "two.test"), _card("shared!", "two.test")]},
+        media_type="manga")
+    H.register_home_feed_source("b1", "bookone", "Book One", {
+        "popular": lambda: [_card("Novel", "book.test"), _card("anime 0", "book.test")]},
+        media_type="books")
+    yield
+    for item_id in ("m1", "m2", "b1"):
+        H.unregister_home_feed_source(item_id)
+
+
+def _titles_of(cards):
+    return [c["title"] for c in cards]
+
+
+def test_manga_and_books_get_rows_of_their_own(as_user, reading_sources):
+    client = as_user("user")
+    data = client.get("/api/home-feed").get_json()
+    assert _titles_of(data["rows"]["manga"]) == ["New One", "New Two", "Shared", "Pop One"]
+    assert [a["source"] for a in data["rows"]["manga"][2]["also"]] == ["mangatwo"]
+    # Same title as an anime, but not the same thing: both stay.
+    assert _titles_of(data["rows"]["books"]) == ["Novel", "anime 0"]
+    assert "anime 0" in _titles_of(data["rows"]["new"])
+    for row in ("new", "popular", "movies"):
+        assert {c["media_type"] for c in data["rows"][row]} <= {"series", "movies"}
+        alone = client.get("/api/home-feed/row/" + row).get_json()["rows"][row]
+        assert {c["media_type"] for c in alone} <= {"series", "movies"}
+    for row in ("manga", "books"):
+        alone = client.get("/api/home-feed/row/" + row).get_json()["rows"]
+        assert alone == {row: data["rows"][row]}
+    order = data["config"]["order"]
+    assert order.index("movies") < order.index("manga") < order.index("books")
+    assert order[-2:] == ["watchlist", "upcoming"]
+    assert {s["id"]: s["types"] for s in data["sources"]}["mangaone"] == ["manga"]
+
+
+def test_without_a_reading_source_nothing_knows_the_rows(as_user, reading_sources):
+    from mediaforge.home_feed import unregister_home_feed_source
+    from mediaforge.web.db import set_setting
+    client = as_user("user")
+
+    def _rows():
+        feed = client.get("/api/home-feed").get_json()
+        cfg = client.get("/api/home-feed/sources").get_json()
+        ids = set(feed["rows"])
+        assert ids - {"new", "popular", "movies"} == ids & {"manga", "books"}
+        assert ids & {"manga", "books"} == set(cfg["config"]["order"]) & {"manga", "books"}
+        assert set(cfg["defaults"]["order"]) == set(cfg["config"]["order"])
+        assert {r["id"] for r in cfg["rows"]} == set(cfg["config"]["order"])
+        return ids & {"manga", "books"}
+
+    assert _rows() == {"manga", "books"}
+    set_setting("source_enabled_bookone", "0")
+    try:
+        assert _rows() == {"manga"}
+        assert client.get("/api/home-feed/row/books").status_code == 404
+        set_setting("source_enabled_mangaone", "0")
+        assert _titles_of(client.get("/api/home-feed").get_json()["rows"]["manga"]) \
+            == ["New Two", "shared!"]
+        for item_id in ("m1", "m2", "b1"):
+            unregister_home_feed_source(item_id)
+        assert _rows() == set()
+    finally:
+        set_setting("source_enabled_bookone", "1")
+        set_setting("source_enabled_mangaone", "1")
+
+
+def test_reading_rows_can_be_hidden_and_filtered_by_default(as_user, reading_sources):
+    from mediaforge.web.db import set_setting
+    client = as_user("user")
+    set_setting("home_default_types_off", "adult,manga")
+    try:
+        client.post("/api/user/preferences",
+                    json={"home_feed_layout": "o:books,manga,new;h:manga"})
+        data = client.get("/api/home-feed").get_json()
+        assert data["config"]["order"][:3] == ["books", "manga", "new"]
+        assert data["config"]["types_off"] == ["adult", "manga"]
+        assert data["rows"]["manga"] == [] and data["rows"]["books"]
+    finally:
+        client.post("/api/user/preferences", json={"home_feed_layout": ""})
+        set_setting("home_default_types_off", "adult")
+
+
+def test_reading_cards_ignore_tmdb_and_need_their_own_rating(as_user, users, rated,
+                                                             reading_sources):
+    """The rating TMDB knows under this name is the anime's."""
+    _rate("New Two", "0")
+    client = as_user("user")
+    cards = client.get("/api/home-feed").get_json()["rows"]["manga"]
+    assert not any("tmdb" in c for c in cards)
+    assert cards[0]["poster_url"].startswith("/api/img?")
+    _limit(users, "6")
+    data = client.get("/api/home-feed").get_json()
+    assert _titles_of(data["rows"]["manga"]) == ["New One"]
+    assert data["rows"]["books"] == []
+
+
+def test_a_search_source_may_declare_the_reading_types():
+    from mediaforge.search import register_search_source, unregister_search_source
+    from mediaforge.web.source_policy import search_sources
+    register_search_source("m3", "mangathree", lambda q: [], media_types=["manga", "junk"])
+    try:
+        types_of = {s["id"]: s["media_types"] for s in search_sources()}
+        assert types_of["mangathree"] == ["manga"]
+    finally:
+        unregister_search_source("m3")
+
+
+@pytest.fixture()
+def reading_library(users, monkeypatch):
+    """Default location: manga and books; a second one: comics and one more book."""
+    from mediaforge.web import db
+
+    def _series(name, added, *numbers):
+        return {"series": name, "key": name, "added_at": added, "issues": [
+            {"key": "comic|%s|%s" % (name, n), "path": "/lib/%s/%s.cbz" % (name, n),
+             "ext": ".cbz", "number": n, "added_at": added} for n in numbers]}
+
+    def _book(title, added, *formats):
+        return {"key": title + "|a", "title": title, "authors": ["A", "B", "C"], "added_at": added,
+                "cover_path": "", "formats": [
+                    {"ext": ext, "path": "/lib/%s.%s" % (title, ext), "readable": ext != "kfx"}
+                    for ext in formats]}
+
+    far = str(db.add_custom_path("reading-far", "/reading-far"))
+    db.set_library_cache("default", {"titles": [], "comics": [_series("Kaiju", 50, "1", "2")],
+                                     "books": [_book("Dune", 40, "epub", "pdf")]})
+    db.set_library_cache(far, {"titles": [], "comics": [_series("Batman", 30, "7")],
+                               "books": [_book("Locked", 20, "kfx")]})
+    kinds = {"manga": {"default"}, "comic": {far}, "book": {"default", far}}
+    monkeypatch.setattr("mediaforge.web.routes.library.lib_path_keys_for_kind",
+                        lambda kind: kinds.get(kind, set()))
+    yield far
+    conn = db.get_db()
+    try:
+        conn.execute("DELETE FROM reading_progress")
+        conn.execute("DELETE FROM library_cache WHERE path_key IN ('default', ?)", (far,))
+        conn.commit()
+    finally:
+        conn.close()
+    db.remove_custom_path(int(far))
+
+
+def _only_default(monkeypatch):
+    monkeypatch.setattr("mediaforge.web.groups.effective_scope", lambda uid, role: ["default"])
+
+
+def test_downloaded_folders_name_the_reading_shelves(as_user, reading_library, monkeypatch):
+    from mediaforge.web.db import set_setting
+    client = as_user("user")
+    data = client.get("/api/downloaded-folders").get_json()
+    assert (data["manga"], data["books"]) == (["Kaiju"], ["Dune", "Locked"])
+    assert not {"Kaiju", "Dune"} & set(data["folders"])
+    # A media server knows the videos only; the shelves are still ours.
+    set_setting("mediascan_enabled", "1")
+    set_setting("mediascan_source", "plex")
+    try:
+        data = client.get("/api/downloaded-folders").get_json()
+        assert data["source"] == "mediascan" and data["manga"] == ["Kaiju"]
+    finally:
+        set_setting("mediascan_enabled", "0")
+        set_setting("mediascan_source", "")
+    _only_default(monkeypatch)
+    assert client.get("/api/downloaded-folders").get_json()["books"] == ["Dune"]
+
+
+def test_the_library_panel_counts_the_reading_shelves(as_user, users, rated, reading_library,
+                                                      monkeypatch):
+    def panel():
+        data = as_user("user").get("/api/home-panel/library").get_json()
+        return ({s["label_key"]: s["value"] for s in data["stats"]},
+                [(i["title"], i["href"]) for i in data["items"]])
+
+    stats, items = panel()
+    assert (stats["hp_manga"], stats["hp_comics"], stats["hp_books"]) == ("1", "1", "2")
+    assert "hp_size" in stats, "the cap on the figures must not cut the last one off"
+    assert items == [("Kaiju", "/library/manga"), ("Dune", "/library/books"),
+                     ("Batman", "/library/comics"), ("Locked", "/library/books")]
+    _rate("Dune", "16")
+    _limit(users, "6")
+    assert panel()[0]["hp_books"] == "1"
+    _only_default(monkeypatch)
+    stats, items = panel()
+    assert set(stats) == {"hp_series", "hp_episodes", "hp_movies", "hp_size", "hp_manga"}
+    assert items == [("Kaiju", "/library/manga")]
+
+
+def test_continue_reading_is_per_account_and_scoped(as_user, reading_library, monkeypatch):
+    from mediaforge.web import db
+
+    def _reading(role="user"):
+        return as_user(role).get("/api/home-feed/personal").get_json()["reading"]
+
+    assert _reading() == []
+    conn = db.get_db()
+    try:
+        conn.executemany(
+            "INSERT INTO reading_progress (username, book_key, location, percent, finished, "
+            "updated_at) VALUES (?, ?, ?, ?, ?, ?)", [
+                ("test-user", "Dune|a", "12", 40, 0, "2026-01-02"),
+                ("test-user", "comic|Batman|7", "3", 20, 0, "2026-01-03"),
+                ("test-user", "comic|Kaiju|1", "9", 100, 1, "2026-01-04"),
+                ("test-user", "gone|a", "9", 50, 0, "2026-01-05"),
+                ("test-user", "Locked|a", "9", 50, 0, "2026-01-05"),
+                ("test-admin", "comic|Kaiju|2", "5", 60, 0, "2026-01-01"),
+                ("", "comic|Kaiju|2", "5", 60, 0, "2026-01-06")])
+        conn.commit()
+    finally:
+        conn.close()
+    batman, dune = _reading()
+    assert (batman["title"], batman["ext"], batman["key"]) == ("Batman #7", "cbz", "comic|Batman|7")
+    assert batman["poster_url"] == "/api/library/comic/cover?path=%2Flib%2FBatman%2F7.cbz"
+    # "12" is a page of the PDF; the EPUB would open at the start. The cover
+    # still comes from the EPUB, like on the shelf.
+    assert (dune["path"], dune["sub"], dune["percent"]) == ("/lib/Dune.pdf", "A, B", 40)
+    assert dune["poster_url"].endswith("Dune.epub")
+    assert _titles_of(_reading("admin")) == ["Kaiju #2"]
+    _only_default(monkeypatch)
+    assert _titles_of(_reading()) == ["Dune"]

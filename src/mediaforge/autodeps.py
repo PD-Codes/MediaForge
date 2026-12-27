@@ -537,6 +537,9 @@ def ensure_ffmpeg() -> Optional[Path]:
 # Player paths
 # -----------------------------
 _MPV_DOWNLOAD_URL = "https://softarchiv.com/download/mpv.exe"
+# mpv v0.41.0-654-g779378c24. A new file on the server needs its checksum here,
+# otherwise every installation without mpv.exe refuses the download.
+_MPV_SHA256 = "a5adc583e88c9c8e1c8c44c787c07bedd7d32d5ad8b31212b16add2911d64f9b"
 _mpv_download_status: dict = {"state": "idle", "pct": 0, "error": ""}  # thread-safe enough for reads
 _mpv_download_lock = __import__("threading").Lock()
 
@@ -593,9 +596,10 @@ def _download_mpv_windows() -> None:
     Runs in a background thread started by :func:`ensure_mpv_windows_async`;
     reports progress via the module-level ``_mpv_download_status`` dict
     (read by :func:`get_mpv_download_status`). Downloads to a temp file first
-    and renames on completion so a half-finished download is never mistaken
-    for a valid binary.
+    and renames it only when the checksum is right, so neither a half-finished
+    nor a swapped download is ever run.
     """
+    import hashlib
     import urllib.request
     from .config import ssl_context_for
 
@@ -628,17 +632,21 @@ def _download_mpv_windows() -> None:
         with _resp as resp, open(tmp, "wb") as fh:
             total_size = int(resp.headers.get("Content-Length") or 0)
             read_bytes = 0
+            digest = hashlib.sha256()
             while True:
                 chunk = resp.read(64 * 1024)
                 if not chunk:
                     break
                 fh.write(chunk)
+                digest.update(chunk)
                 read_bytes += len(chunk)
                 if total_size > 0:
                     _mpv_download_status["pct"] = min(
                         int(read_bytes * 100 / total_size), 99
                     )
 
+        if digest.hexdigest() != _MPV_SHA256:
+            raise ValueError("Prüfsumme von mpv.exe stimmt nicht, Datei verworfen")
         tmp.rename(dest)
         _mpv_download_status["state"] = "done"
         _mpv_download_status["pct"] = 100

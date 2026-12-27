@@ -8,7 +8,8 @@ HLS exactly as the website does — no re-encode, no timestamp tampering, no CPU
 
 Flow:
   * ``create_proxy_session(headers)`` stores the provider headers under a token.
-  * The browser loads ``/api/proxy/<token>/r/<b64(playlist_url)>``.
+  * The browser loads ``/api/proxy/<token>/r/<sig>/<b64(playlist_url)>``. The
+    signature is made by the route: only links it handed out are fetched.
   * Playlists are fetched server-side and every child URI (variants, segments,
     EXT-X-KEY / EXT-X-MAP / EXT-X-MEDIA) is rewritten to point back at the proxy
     with the resolved absolute URL. Non-playlist resources (segments, keys) are
@@ -50,31 +51,36 @@ _lock = threading.Lock()
 # re-attach the provider's Referer/User-Agent to every playlist/segment
 # request without exposing those headers to the browser.
 
-def create_proxy_session(headers: dict | None) -> str:
+def create_proxy_session(headers: dict | None, user_id) -> str:
     """Create a new proxy session for the given provider headers and return its token.
+
+    Only the account it was created for (*user_id*) can use or close it.
 
     Used by: routes/stream.py when starting a stream-from-source playback.
     """
     _reap()
     token = uuid.uuid4().hex
     with _lock:
-        _sessions[token] = {"headers": dict(headers or {}), "last": time.time()}
+        _sessions[token] = {"headers": dict(headers or {}), "user_id": user_id,
+                            "last": time.time()}
     return token
 
 
-def get_proxy_session(token: str) -> dict | None:
-    """Look up a session by token, refreshing its last-access time (keeps it alive)."""
+def get_proxy_session(token: str, user_id) -> dict | None:
+    """Look up *user_id*'s session by token, refreshing its last-access time (keeps it alive)."""
     with _lock:
         s = _sessions.get(token)
-        if s:
-            s["last"] = time.time()
+        if not s or s["user_id"] != user_id:
+            return None
+        s["last"] = time.time()
     return s
 
 
-def close_proxy_session(token: str):
-    """Explicitly drop a session, e.g. when playback ends."""
+def close_proxy_session(token: str, user_id):
+    """Explicitly drop *user_id*'s session, e.g. when playback ends."""
     with _lock:
-        _sessions.pop(token, None)
+        if token in _sessions and _sessions[token]["user_id"] == user_id:
+            del _sessions[token]
 
 
 def _reap():
@@ -311,10 +317,10 @@ def is_playlist(data: bytes) -> bool:
 
 # ── Playlist rewriting ─────────────────────────────────────────────────────────
 
-def rewrite_playlist(text: str, playlist_url: str, proxy_base: str) -> str:
+def rewrite_playlist(text: str, playlist_url: str, proxy_link) -> str:
     """Rewrite all child URIs in an HLS playlist to go through the proxy.
 
-    ``proxy_base`` ends with ``/`` (e.g. ``/api/proxy/<token>/r/``). Relative
+    ``proxy_link(url)`` returns the proxied link for an absolute URL. Relative
     URIs are resolved against ``playlist_url`` (the playlist's own final URL).
     """
     out = []
@@ -328,10 +334,10 @@ def rewrite_playlist(text: str, playlist_url: str, proxy_base: str) -> str:
             m = _URI_ATTR_RE.search(line)
             if m:
                 child_abs = urljoin(playlist_url, m.group(1))
-                line = line[:m.start(1)] + proxy_base + b64e(child_abs) + line[m.end(1):]
+                line = line[:m.start(1)] + proxy_link(child_abs) + line[m.end(1):]
             out.append(line)
         else:
             # A media/segment/variant URI line.
             child_abs = urljoin(playlist_url, stripped)
-            out.append(proxy_base + b64e(child_abs))
+            out.append(proxy_link(child_abs))
     return "\n".join(out)

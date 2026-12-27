@@ -31,8 +31,10 @@ FEED_ROWS = ("new", "popular")
 
 # Values accepted for media_type. "adult" is its own type (rather than a flag
 # on "series") because the 18+ chip has to be able to switch a source off
-# without touching the source filter.
-FEED_TYPES = ("series", "movies", "adult")
+# without touching the source filter. "manga" and "books" each have a discovery
+# row of their own and never appear in "new", "popular" or "movies".
+READING_FEED_TYPES = ("manga", "books")
+FEED_TYPES = ("series", "movies", "adult") + READING_FEED_TYPES
 
 # Source ids the built-in feed already owns.
 RESERVED_SOURCE_IDS = frozenset({
@@ -67,14 +69,18 @@ def register_home_feed_source(item_id, source_id, label, fetchers,
       without one counts as unrated, and an unrated MODULE card is hidden
       whenever a kids ceiling is active (web/age_gate.py). The core fills it in
       from the TMDB cache when it can match the title, so a catalogue TMDB does
-      not know is exactly the case where the value has to come from here.
+      not know is exactly the case where the value has to come from here. Manga
+      and books are never looked up in TMDB, so theirs always has to.
       ``url`` should be resolvable by
       :func:`mediaforge.providers.resolve_provider`. Returning ``None``
       signals "upstream failed", which makes the row report the source as
       unavailable instead of silently empty; returning ``[]`` means "nothing
       new", which is a different thing.
-    - ``media_type``: ``"series"``, ``"movies"`` or ``"adult"``. Decides which
-      type chip filters the cards, and whether they also feed the Movies row.
+    - ``media_type``: ``"series"``, ``"movies"``, ``"adult"``, ``"manga"`` or
+      ``"books"``. Decides which type chip filters the cards, and whether they
+      also feed the Movies row. ``"manga"`` and ``"books"`` cards appear only
+      in the row of that name (its "new" cards first, then the "popular" ones),
+      which exists while at least one enabled source of the type does.
       An ``"adult"`` source is only ever fetched when the user turned the 18+
       chip on.
     - ``color``: optional CSS color for the chip dot (e.g. ``"#7c5cff"``).

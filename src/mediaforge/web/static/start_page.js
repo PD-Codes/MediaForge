@@ -416,6 +416,10 @@
       const home = window.__HOME_I18N || {};
       const types = [["series", home.series || "Series"], ["movies", home.movies || "Movies"],
                      ["adult", "18+"]];
+      // Offered only while a source feeds the row of the same name.
+      ["manga", "books"].forEach(function (id) {
+        if (state[scope].order.indexOf(id) !== -1) types.splice(-1, 0, [id, ROW_LABELS[id]]);
+      });
       typeWrap.innerHTML = types.map(function (pair) {
         const off = state[scope].typesOff.indexOf(pair[0]) !== -1;
         return '<label class="settings-checkbox-row"><input type="checkbox" class="chb-main" ' +

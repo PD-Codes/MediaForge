@@ -4,6 +4,8 @@ Extracted from create_app as a plain route-registration function
 (no Flask blueprint: endpoint names stay bare so url_for() keeps working).
 """
 
+from ...reading_sources import reading_source_for
+from ..age_gate import refuse_download
 from ..db import add_to_queue
 from ..db import cancel_queue_item
 from ..db import clear_completed
@@ -177,7 +179,8 @@ def _attach_cached_posters(items):
             keys = {}
             for it in items:
                 title = it.get("title")
-                if title:
+                # TMDB has the anime's poster, not the manga's.
+                if title and not it.get("reading"):
                     keys[title] = title + "|||" + country + "|||" + ui_lang
             if keys:
                 # The light projection: reading the poster path used to parse
@@ -186,7 +189,7 @@ def _attach_cached_posters(items):
                 hits = get_tmdb_cache_bulk_light(list(set(keys.values())))
                 for it in items:
                     path = (hits.get(keys.get(it.get("title"), "")) or {}).get("poster_path")
-                    if path:
+                    if path and not it.get("reading"):
                         raw = "https://image.tmdb.org/t/p/w154" + path
                         it["poster"] = "/api/img?url=" + _up.quote(raw, safe="")
 
@@ -290,6 +293,19 @@ def _restart_episodes(item):
         return [], "unparsable"
 
 
+def _item_urls(item) -> set:
+    """Every episode URL of the row. The failed ones are looked up as well,
+    because a per-episode retry shortens the row's own list."""
+    urls = set()
+    for column in ("episodes", "errors"):
+        try:
+            entries = json.loads(item.get(column) or "[]")
+        except ValueError:
+            continue
+        urls.update(e.get("url") if isinstance(e, dict) else e for e in entries)
+    return urls
+
+
 def register_queue_routes(app):
     """Register the download queue CRUD, pause/resume and per-item control endpoints."""
     @app.route("/api/download", methods=["POST"])
@@ -339,15 +355,9 @@ def register_queue_routes(app):
         if not episodes:
             return jsonify({"error": "episodes list is required"}), 400
 
-        # A kids ACCOUNT may not download at all. Not "may download things
-        # under the limit": the limit is judged from TMDB metadata that may
-        # simply be absent, so an allowed download would be one nobody could
-        # vouch for -- and the file it produces then sits in the library
-        # forever. The kids MODE (a shared account, PIN-protected) is left
-        # alone: an adult is the one who set it and can step back out of it.
-        from ..age_gate import is_kids_account
-        if is_kids_account():
-            return jsonify({"error": "not permitted", "code": "age_limited"}), 403
+        refused = refuse_download(series_url, *episodes)
+        if refused:
+            return refused
 
         if (
             language == "English Sub"
@@ -458,6 +468,7 @@ def register_queue_routes(app):
         # queue rows show the group's name instead.
         from ..error_explain import summarize as _explain_errors
 
+        _reading = {}       # series_url -> "manga", "book" or ""
         for _it in items:
             # No `episodes`: every row's full episode-URL list was ~80% of this
             # payload (polled every 2 s) and nothing that reads /api/queue
@@ -466,6 +477,11 @@ def register_queue_routes(app):
             if _it.get("foreign"):
                 continue
             _it["language_label"] = language_display(_it.get("language"))
+            _url = _it.get("series_url") or ""
+            if _url not in _reading:
+                _source = reading_source_for(_url)
+                _reading[_url] = _source.kind if _source else ""
+            _it["reading"] = _reading[_url]
             # Secondary row of a multi-language download. Without saying so the
             # queue shows what looks like the same season queued twice; the
             # arrow says this row only adds a track to the other one's file.
@@ -641,6 +657,9 @@ def register_queue_routes(app):
             return jsonify({"error": "Could not parse episode list"}), 500
         if not episodes:
             return jsonify({"error": "No episodes to restart"}), 400
+        refused = refuse_download(*episodes)
+        if refused:
+            return refused
 
         # Reset the existing row in-place (no new row created)
         ok, err = restart_queue_item_inplace(queue_id, episodes)
@@ -677,6 +696,11 @@ def register_queue_routes(app):
             return _denied
         if item["status"] not in ("failed", "cancelled", "completed"):
             return jsonify({"error": "Only failed, cancelled or completed items support per-episode retry"}), 400
+        if ep_url not in _item_urls(item):
+            return jsonify({"error": "Not an episode of this item"}), 400
+        refused = refuse_download(ep_url)
+        if refused:
+            return refused
         ok, err = retry_single_episode(queue_id, ep_url)
         if not ok:
             return jsonify({"error": err}), 400
@@ -718,13 +742,12 @@ def register_queue_routes(app):
             return jsonify({"error": "unknown action"}), 400
 
         # "retry" re-queues downloads, which is the one thing a kids account
-        # must not do -- /api/download refuses it for the same reason (see
-        # api_download above). The other actions stay open, matching the
-        # standing of the singular endpoints they batch.
+        # must not do. The other actions stay open, matching the standing of
+        # the singular endpoints they batch.
         if action == "retry":
-            from ..age_gate import is_kids_account
-            if is_kids_account():
-                return jsonify({"error": "not permitted", "code": "age_limited"}), 403
+            refused = refuse_download()
+            if refused:
+                return refused
         if not isinstance(raw_ids, list) or not raw_ids:
             return jsonify({"error": "no items selected"}), 400
         # Cap the batch. The ids come from a browser and each one is a
@@ -785,6 +808,8 @@ def register_queue_routes(app):
                         episodes, _perr = _restart_episodes(_item)
                         if not episodes:
                             ok, err = False, "no episodes"
+                        elif refuse_download(*episodes):
+                            ok, err = False, "not permitted"
                         else:
                             ok, err = restart_queue_item_inplace(queue_id, episodes)
                 else:

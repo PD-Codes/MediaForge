@@ -78,6 +78,7 @@
 
 /* Inline selects (language / provider / path) */
 .asf-row { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+.asf-row[hidden] { display: none; }
 .asf-row label { min-width: 92px; font-size: 0.82rem; color: var(--text-secondary, #c4c4d4); }
 .asf-select {
   flex: 1;

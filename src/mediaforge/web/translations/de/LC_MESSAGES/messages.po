@@ -1522,6 +1522,10 @@ msgstr "4–8 Ziffern"
 msgid "Reset to the factory default"
 msgstr "Auf Werkseinstellung zurücksetzen"
 
+#: src/mediaforge/web/templates/_start_page_form.html:43
+msgid "Books"
+msgstr "Bücher"
+
 # ── stats.html ────────────────────────────────────────────────────────────
 #: src/mediaforge/web/templates/_stats_body.html:10
 #: src/mediaforge/web/templates/monitoring.html:39
@@ -2796,6 +2800,103 @@ msgstr "Lesemodus"
 #: src/mediaforge/web/templates/base.html:2115
 msgid "Scroll"
 msgstr "Scrollen"
+
+#: src/mediaforge/web/templates/base.html:2167
+msgid "Direction"
+msgstr "Leserichtung"
+
+#: src/mediaforge/web/templates/base.html:2169
+msgid "As the chapter says"
+msgstr "Wie im Kapitel angegeben"
+
+#: src/mediaforge/web/templates/base.html:2170
+msgid "Left to right"
+msgstr "Von links nach rechts"
+
+#: src/mediaforge/web/templates/base.html:2171
+msgid "Right to left"
+msgstr "Von rechts nach links"
+
+#: src/mediaforge/web/templates/base.html:2163
+msgid "All pages below each other"
+msgstr "Alle Seiten untereinander"
+
+#: src/mediaforge/web/templates/base.html:2161
+msgctxt "reader pages"
+msgid "Single"
+msgstr "Einzeln"
+
+#: src/mediaforge/web/templates/base.html:2162
+msgctxt "reader pages"
+msgid "Double"
+msgstr "Doppelt"
+
+#: src/mediaforge/web/templates/base.html:2163
+msgctxt "reader pages"
+msgid "Strip"
+msgstr "Streifen"
+
+#: src/mediaforge/web/templates/base.html:2047
+msgid "Search in the book"
+msgstr "Im Buch suchen"
+
+#: src/mediaforge/web/templates/base.html:2096
+msgid "Contents"
+msgstr "Inhalt"
+
+#: src/mediaforge/web/templates/base.html:2098
+msgid "Highlights"
+msgstr "Markierungen"
+
+#: src/mediaforge/web/templates/base.html:2109
+msgid "Copy all"
+msgstr "Alles kopieren"
+
+#: src/mediaforge/web/templates/base.html:2115
+msgid "Word or phrase"
+msgstr "Wort oder Satzteil"
+
+#: src/mediaforge/web/templates/base.html:2124
+msgid "Selected passage"
+msgstr "Ausgewählte Stelle"
+
+#: src/mediaforge/web/templates/base.html:2131
+msgid "Note"
+msgstr "Notiz"
+
+#: src/mediaforge/web/templates/base.html:2143
+msgid "Go to this place"
+msgstr "Zur Stelle springen"
+
+#: src/mediaforge/web/templates/base.html:2234
+msgid "Page"
+msgstr "Seite"
+
+#: src/mediaforge/web/templates/base.html:2246
+msgid "Dark pages"
+msgstr "Dunkle Seiten"
+
+#: src/mediaforge/web/templates/base.html:2298
+msgid "Fit to width"
+msgstr "An die Breite anpassen"
+
+#: src/mediaforge/web/templates/base.html:2299
+msgid "Show the whole page"
+msgstr "Ganze Seite zeigen"
+
+#: src/mediaforge/web/templates/base.html:2291
+msgid "Position in the book"
+msgstr "Position im Buch"
+
+#: src/mediaforge/web/templates/base.html:2271
+msgctxt "reader pages"
+msgid "One"
+msgstr "Eine"
+
+#: src/mediaforge/web/templates/base.html:2272
+msgctxt "reader pages"
+msgid "Two"
+msgstr "Zwei"
 
 #: src/mediaforge/web/templates/calendar.html:17
 msgid "Upcoming episode air dates for your AutoSync jobs"
@@ -4704,6 +4805,10 @@ msgstr "Gib die PIN ein, um die Altersgrenze von dieser Seite zu entfernen."
 msgid "Unlock"
 msgstr "Entsperren"
 
+#: src/mediaforge/web/templates/index.html:782
+msgid "Continue reading"
+msgstr "Weiterlesen"
+
 #: src/mediaforge/web/templates/integrations.html:13
 msgid "Connect external services"
 msgstr "Externe Dienste verbinden"
@@ -5981,6 +6086,32 @@ msgstr ""
 msgid "Issues"
 msgstr "Ausgaben"
 
+#: src/mediaforge/web/templates/library_comics.html:27
+msgid "Search series, publisher or chapter…"
+msgstr "Reihe, Verlag oder Kapitel suchen…"
+
+#: src/mediaforge/web/templates/library_comics.html:47
+msgid "Series with more than one chapter"
+msgstr "Reihen mit mehr als einem Kapitel"
+
+#: src/mediaforge/web/templates/library_comics.html:48
+msgid "Single chapters and one-shots"
+msgstr "Einzelkapitel und One-Shots"
+
+#: src/mediaforge/web/templates/library_comics.html:59
+msgid "Every chapter on its own card"
+msgstr "Jedes Kapitel auf einer eigenen Karte"
+
+#: src/mediaforge/web/templates/library_comics.html:59
+msgid "Single chapters"
+msgstr "Einzelkapitel"
+
+#: src/mediaforge/web/templates/library_comics.html:67
+msgid "Sort by chapter count, or by date added in the single-chapter view"
+msgstr ""
+"Nach Kapitelzahl sortieren, in der Einzelkapitel-Ansicht nach "
+"Hinzufügedatum"
+
 #: src/mediaforge/web/templates/library_hub.html:15
 msgid "Every media type has its own library. Pick one to browse it."
 msgstr ""
@@ -7067,6 +7198,14 @@ msgstr "Medienserver-Benutzer"
 #: src/mediaforge/web/templates/profile.html:232
 msgid "Not linked"
 msgstr "Nicht verknüpft"
+
+#: src/mediaforge/web/templates/profile.html:260
+msgid ""
+"An administrator has to approve this choice first. Until then, MediaForge "
+"uses its own playback positions."
+msgstr ""
+"Ein Administrator muss diese Auswahl erst freigeben. Bis dahin verwendet "
+"MediaForge die eigenen Wiedergabepositionen."
 
 #: src/mediaforge/web/templates/profile.html:261
 msgid "The two new passwords do not match."

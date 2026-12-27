@@ -18,8 +18,9 @@ Why this is a separate module and not more routes in integrations.py:
 * Both servers are asked with the *admin* token that is already stored. That
   is a deliberate trade-off the user picked over a second login per account:
   it means the id in ``mediaplayer_user`` decides whose history is read, so
-  every entry point below validates that id against list_users() before it
-  is put into a URL. An unvalidated id here would be an IDOR *and* a path
+  callers take the id from linked_user(), which ignores a choice no admin
+  approved, and every entry point below validates it against list_users()
+  before it is put into a URL. An unvalidated id here would be a path
   injection into the media server's API.
 
 Nothing in here raises: a home page must not break because Jellyfin is down.
@@ -166,13 +167,31 @@ def _list_users(cfg) -> list:
     return out
 
 
+def linked_user() -> str:
+    """The media-server id whose data the current account may read, or "".
+
+    ``mediaplayer_user`` is the account's own claim. It counts for an admin, or
+    once an admin has approved exactly this id (``mediaplayer_user_ok``).
+    """
+    from flask import session
+
+    from .db import get_user_ui_prefs
+    from .request_context import get_current_user_info
+
+    prefs = get_user_ui_prefs(session.get("user_id"))
+    choice = prefs.get("mediaplayer_user", "")
+    if choice and (choice == prefs.get("mediaplayer_user_ok")
+                   or get_current_user_info()[1]):
+        return choice
+    return ""
+
+
 def resolve_user(user_id) -> dict:
     """Return the ``{"id","name"}`` entry for *user_id*, or ``{}``.
 
-    The gate for everything below. A caller must never pass a stored id
-    straight into a request URL: the value comes from a per-user preference,
-    so an account could otherwise point it at any id it likes (another
-    person's history) or at path-traversal junk.
+    The gate for everything below: only an id the server itself lists may end
+    up in a request URL. Whether the account may read that person's data is
+    decided before, by linked_user().
     """
     wanted = str(user_id or "").strip()
     if not wanted:

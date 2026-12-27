@@ -5,7 +5,8 @@ Filter JSON schema (stored in autosync_jobs.episode_filter, may be NULL):
     {
         "mode": "all" | "selected",
         "seasons": { "<season_number>": true | false | "1-12,15" },
-        "include_movies": true | false
+        "include_movies": true | false,
+        "from": 7.5                     (manga and books only, optional)
     }
 
 Semantics
@@ -26,12 +27,17 @@ Semantics
 Movies / specials (``are_movies`` collection) are controlled solely by
 ``include_movies`` and are never episode-filtered.
 
+A manga or book job has no seasons to pick from; ``from`` is the first chapter
+or volume it follows (:func:`chapter_included`).
+
 Used by: autosync_worker.py, which calls parse_filter() once per job and then
 movie_included()/episode_included() per candidate item while syncing.
 """
 
 import json
 import logging
+import math
+import re
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +86,23 @@ def parse_filter(raw):
 
     # An "all"-mode filter with no exclusions and no movies is equivalent to no
     # filter -> let callers treat it as legacy behaviour.
-    return {"mode": mode, "seasons": seasons, "include_movies": include_movies}
+    flt = {"mode": mode, "seasons": seasons, "include_movies": include_movies}
+    try:
+        start = float(data["from"])
+        if math.isfinite(start):
+            flt["from"] = start
+    except (KeyError, TypeError, ValueError):
+        pass
+    return flt
+
+
+def chapter_included(flt, number):
+    """Whether a chapter is not before the filter's ``from``. *number* is its
+    text, "" for an extra: that has no place in the order, so it is left out."""
+    if not flt or "from" not in flt:
+        return True
+    numbers = re.findall(r"\d+(?:\.\d+)?", number)
+    return bool(numbers) and float(numbers[-1]) >= flt["from"]     # 12-13 has 13 in it
 
 
 def parse_range(spec):

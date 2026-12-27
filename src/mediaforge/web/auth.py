@@ -156,6 +156,20 @@ def get_current_user():
     }
 
 
+def _session_account():
+    """The users row of this session, or None when the account is gone. That
+    includes an id that a restored backup gave to somebody else."""
+    conn = get_db()
+    try:
+        row = conn.execute("SELECT username, role FROM users WHERE id = ?",
+                           (session["user_id"],)).fetchone()
+    finally:
+        conn.close()
+    if row and row["username"] == session.get("user_name", row["username"]):
+        return row
+    return None
+
+
 def refresh_session_role():
     """Re-check the user's role from the DB periodically (every 15s)."""
     uid = session.get("user_id")
@@ -164,16 +178,12 @@ def refresh_session_role():
     last_check = session.get("_role_checked", 0)
     if time.time() - last_check < 15:
         return None
-    conn = get_db()
-    try:
-        row = conn.execute("SELECT role FROM users WHERE id = ?", (uid,)).fetchone()
-        if not row:
-            session.clear()
-            return redirect(url_for("auth.login"))
-        session["user_role"] = row["role"]
-        session["_role_checked"] = time.time()
-    finally:
-        conn.close()
+    row = _session_account()
+    if not row:
+        session.clear()
+        return redirect(url_for("auth.login"))
+    session["user_role"] = row["role"]
+    session["_role_checked"] = time.time()
     return None
 
 
@@ -212,16 +222,10 @@ def adult_required(f):
     """
     @wraps(f)
     def decorated(*args, **kwargs):
-        uid = session.get("user_id")
-        if uid is not None:
-            conn = get_db()
-            try:
-                row = conn.execute(
-                    "SELECT role FROM users WHERE id = ?", (uid,)).fetchone()
-                if row:
-                    session["user_role"] = row["role"]
-            finally:
-                conn.close()
+        if session.get("user_id") is not None:
+            row = _session_account()
+            if row:
+                session["user_role"] = row["role"]
         if session.get("user_role") == "kids":
             if request.is_json or request.path.startswith("/api/"):
                 return jsonify({"error": "not permitted", "code": "age_limited"}), 403
@@ -247,19 +251,15 @@ def admin_required(f):
                 return jsonify({"error": "authentication required"}), 401
             return redirect(url_for("auth.login"))
         # Always verify role from DB for sensitive admin routes
-        conn = get_db()
-        try:
-            row = conn.execute("SELECT role FROM users WHERE id = ?", (uid,)).fetchone()
-            if not row:
-                session.clear()
-                if request.is_json or request.path.startswith("/api/"):
-                    return jsonify({"error": "authentication required"}), 401
-                return redirect(url_for("auth.login"))
-            current_role = row["role"]
-            session["user_role"] = current_role
-            session["_role_checked"] = time.time()
-        finally:
-            conn.close()
+        row = _session_account()
+        if not row:
+            session.clear()
+            if request.is_json or request.path.startswith("/api/"):
+                return jsonify({"error": "authentication required"}), 401
+            return redirect(url_for("auth.login"))
+        current_role = row["role"]
+        session["user_role"] = current_role
+        session["_role_checked"] = time.time()
         if current_role != "admin":
             if request.is_json or request.path.startswith("/api/"):
                 return jsonify({"error": "admin access required"}), 403
@@ -298,11 +298,7 @@ def permission_required(permission: str):
                     return jsonify({"error": "authentication required"}), 401
                 return redirect(url_for("auth.login"))
 
-            conn = get_db()
-            try:
-                row = conn.execute("SELECT role FROM users WHERE id = ?", (uid,)).fetchone()
-            finally:
-                conn.close()
+            row = _session_account()
             if not row:
                 session.clear()
                 if wants_json:
@@ -598,7 +594,19 @@ def admin_dashboard():
 @auth_bp.route("/admin/api/users")
 @admin_required
 def admin_list_users():
-    return jsonify({"users": list_users()})
+    from . import mediaplayer
+    from .db import get_user_ui_prefs
+    users = list_users()
+    for user in users if mediaplayer.is_configured() else []:
+        prefs = get_user_ui_prefs(user["id"])
+        choice = prefs.get("mediaplayer_user")
+        if choice:
+            user["mediaplayer"] = {
+                "id": choice,
+                "name": mediaplayer.resolve_user(choice).get("name") or choice,
+                "approved": choice == prefs.get("mediaplayer_user_ok"),
+            }
+    return jsonify({"users": users})
 
 
 @auth_bp.route("/admin/api/users", methods=["POST"])
@@ -678,6 +686,28 @@ def admin_update_role(user_id):
         return jsonify({"error": err}), 400
     _audit("user", "role_changed", target=before.get("username") or str(user_id),
            detail={"from": before.get("role"), "to": new_role}, severity="notice")
+    return jsonify({"ok": True})
+
+
+@auth_bp.route("/admin/api/users/<int:user_id>/mediaplayer", methods=["PUT"])
+@admin_required
+def admin_update_user_mediaplayer(user_id):
+    """Approve the media-server user an account picked: {"approved": "<id>"},
+    "" withdraws. The id comes from the admin's page rather than from the
+    account, so a choice changed in the meantime is not approved unseen."""
+    data = request.get_json(silent=True) or {}
+    approved = str(data.get("approved") or "")
+    from .audit import audit as _audit
+    from .db import get_user_by_id, set_user_ui_prefs
+    user = get_user_by_id(user_id)
+    if not user:
+        return jsonify({"error": "User not found"}), 400
+    ok, err = set_user_ui_prefs(user_id, {"mediaplayer_user_ok": approved},
+                                allow_protected=True)
+    if not ok:
+        return jsonify({"error": err}), 400
+    _audit("user", "mediaplayer_changed", target=user["username"],
+           detail={"approved": approved}, severity="notice")
     return jsonify({"ok": True})
 
 

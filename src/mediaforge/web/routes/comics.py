@@ -22,6 +22,7 @@ from flask import jsonify
 from flask import request
 
 from ..comics import archive
+from ..comics import comicinfo
 from ..comics import convert
 from ..comics import covers
 from ..media_types import COMIC_EXTS
@@ -31,7 +32,7 @@ logger = get_logger(__name__)
 
 
 # The page lists of the comics being read: (path, size, mtime_ns) ->
-# (fmt, source, source_fmt, pages). The reader asks /pages once and then /page
+# (fmt, source, source_fmt, pages, hints). The reader asks /pages once and then /page
 # for every page, and each of those used to sniff the file, open the archive
 # and read + naturally sort its whole directory, then open and parse it again
 # for the one member: three opens and two directory reads per page turn, over
@@ -74,6 +75,30 @@ def _index_put(key, value):
 def _index_drop(key):
     with _index_lock:
         _index.pop(key, None)
+
+
+# ComicInfo "Format" values of a strip that is scrolled instead of turned.
+_STRIP_FORMATS = frozenset({"web comic", "webcomic", "webtoon", "long strip"})
+
+
+def _reading_hints(source, source_fmt):
+    """What the file's ComicInfo.xml says about reading it: ``(rtl, strip)``,
+    with rtl None when it does not say."""
+    info = comicinfo.read(source, source_fmt)
+    rtl = bool(info.get("rtl")) if "manga" in info else None
+    return rtl, info.get("format", "").lower() in _STRIP_FORMATS
+
+
+def _pages_answer(path, fmt, pages, hints):
+    """The /pages body of a readable comic. The location's half of `rtl` is
+    looked up per request: the assignment can change while the file does not."""
+    from .library import lib_in_manga_only_location
+    rtl, strip = hints
+    if rtl is None:
+        rtl = lib_in_manga_only_location(path)
+    return jsonify({"ok": True, "readable": True, "format": fmt,
+                    "count": len(pages), "pages": pages,
+                    "rtl": rtl, "strip": strip})
 
 
 def _page_etag(key, source, index):
@@ -137,6 +162,7 @@ def register_comic_routes(app):
 
         Returns member names rather than URLs so the reader can address pages
         by index and does not have to round-trip a name it never needs.
+        `rtl` and `strip` are the reading direction and layout to start with.
 
         Called from static/reader.js's comic engine.
         """
@@ -147,9 +173,8 @@ def register_comic_routes(app):
         key = _index_key(path)
         hit = _index_get(key)
         if hit is not None:
-            fmt, _source, _source_fmt, pages = hit
-            return jsonify({"ok": True, "readable": True, "format": fmt,
-                            "count": len(pages), "pages": pages})
+            fmt, _source, _source_fmt, pages, hints = hit
+            return _pages_answer(path, fmt, pages, hints)
 
         fmt = archive.sniff(path)
         if fmt in archive.DIRECT_FORMATS:
@@ -183,9 +208,9 @@ def register_comic_routes(app):
         if not pages:
             return jsonify({"ok": False, "readable": False, "format": fmt,
                             "reason": "no_pages", "count": 0, "pages": []})
-        _index_put(key, (fmt, source, source_fmt, pages))
-        return jsonify({"ok": True, "readable": True, "format": fmt,
-                        "count": len(pages), "pages": pages})
+        hints = _reading_hints(source, source_fmt)
+        _index_put(key, (fmt, source, source_fmt, pages, hints))
+        return _pages_answer(path, fmt, pages, hints)
 
     @app.route("/api/library/comic/page")
     def api_comic_page():
@@ -211,7 +236,7 @@ def register_comic_routes(app):
         hit = _index_get(key)
         while True:
             if hit is not None:
-                _fmt, source, source_fmt, pages = hit
+                _fmt, source, source_fmt, pages, _hints = hit
             else:
                 fmt = archive.sniff(path)
                 source, source_fmt = _readable_source(path, fmt)
@@ -219,7 +244,8 @@ def register_comic_routes(app):
                     return jsonify({"error": "not readable"}), 409
                 pages = archive.list_pages(source, source_fmt)
                 if pages:
-                    _index_put(key, (fmt, source, source_fmt, pages))
+                    _index_put(key, (fmt, source, source_fmt, pages,
+                                     _reading_hints(source, source_fmt)))
             if index < 0 or index >= len(pages):
                 return jsonify({"error": "page out of range"}), 404
 

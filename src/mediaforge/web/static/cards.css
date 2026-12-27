@@ -684,6 +684,16 @@
   flex-shrink: 0;
 }
 
+/* "read" / "40 %" behind a manga chapter that was opened online */
+.ep-read {
+  color: var(--text-muted);
+  font-size: 0.76rem;
+  line-height: 1.5;
+  flex-shrink: 0;
+}
+
+#readingResumeBtn[hidden] { display: none; }
+
 .ep-langs {
   display: flex;
   align-items: center;

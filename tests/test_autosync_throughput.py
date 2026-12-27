@@ -212,6 +212,102 @@ def test_fallback_group_fetches_only_what_is_missing_in_the_best_language(
     }
 
 
+@pytest.mark.parametrize("folder,title,same", [
+    ("Naruto", "Naruto", True),
+    ("Naruto (2002) [imdbid-tt0409591]", "Naruto", True),
+    ("Naruto [imdbid-tt0409591]", "Naruto", True),
+    ("Naruto 2002", "Naruto", True),
+    ("Naruto - German Dub", "Naruto", True),
+    ("Naruto.S01.German.DL.1080p.BluRay", "Naruto", True),
+    ("Solo Leveling Season 2", "Solo Leveling", True),
+    ("Kaguya-sama Love is War (2019)", "Kaguya-sama: Love is War", True),
+    ("Hell's Paradise (2023)", "Hells Paradise", True),
+    ("[Oshi no Ko] [imdbid-tt21030032]", "[Oshi no Ko]", True),
+    ("Naruto [BluRay]", "Naruto", True),
+    ("Naruto [Dual Audio]", "Naruto", True),
+    ("Naruto {tmdb-46260}", "Naruto", True),
+    ("Fatestay night [Unlimited Blade Works] (2014)", "Fate/stay night", False),
+    ("Shingeki no Kyojin (2013)", "Attack on Titan", True),
+    ("Naruto Shippuden", "Naruto", False),
+    ("Naruto Shippuden (2007) [imdbid-tt0988824]", "Naruto", False),
+    ("Naruto", "Naruto Shippuden", False),
+    ("One Piece Film Red (2022)", "One Piece", False),
+    ("Monsters 2019", "Monster", False),
+    ("Blade Runner 2049", "Blade Runner", False),
+    ("Fullmetal Alchemist (2003)", "Fullmetal Alchemist: Brotherhood", False),
+])
+def test_scan_takes_only_folders_of_this_very_series(folder, title, same):
+    from mediaforge.web.autosync_worker import _folder_is_series
+
+    aliases = {"attackontitan": "shingeki no kyojin (2013)"}
+    assert _folder_is_series(folder, title.lower(), aliases) is same
+
+
+def test_a_shorter_title_counts_unless_it_holds_the_same_episodes(app, make_job, monkeypatch):
+    """Another provider may have stored the show without its subtitle: nobody
+    wants that library downloaded again."""
+    from mediaforge.web import autosync_worker as aw
+
+    job = make_job()
+    title = job["title"] + ": Subtitle"
+    offers = {n: ["German Dub"] for n in (1, 2, 3)}
+    monkeypatch.setattr(aw, "resolve_provider",
+                        lambda url: _fake_provider(title, job["series_url"], offers, _Counter()))
+
+    def missing():
+        report = {}
+        with app.app_context():
+            aw._run_autosync_for_job(job, dry_run=True, report=report)
+        assert report.get("ok") is True, report
+        return [url[-1] for entry in report["languages"] for url in entry["sample"]]
+
+    short, own = _downloads() / job["title"], _downloads() / (job["title"] + " Subtitle (2020)")
+    _touch_episode(short, job["title"], 1)
+    _touch_episode(short, job["title"], 2)
+    assert missing() == ["3"]
+    _touch_episode(own, job["title"], 3)
+    assert missing() == []
+    # Episode 1 in both folders: the short one belongs to a different show.
+    _touch_episode(own, job["title"], 1)
+    assert missing() == ["2"]
+
+
+def test_upgrade_never_involves_a_show_with_a_longer_title(app, make_job, monkeypatch):
+    """Only the sequel's file is on disk: it is neither "already there" nor an
+    old copy to replace, while the show's own file is both."""
+    from mediaforge.web import autosync_worker as aw
+
+    monkeypatch.setenv("MEDIAFORGE_LANG_SEPARATION", "1")
+    monkeypatch.setattr(aw, "is_group_ref", lambda value: value == "group:pytest")
+    monkeypatch.setattr(aw, "resolve_chain", lambda value: ["German Dub", "German Sub"])
+    monkeypatch.setattr(aw, "deletes_replaced", lambda value: True)
+    queued = []
+    monkeypatch.setattr(aw, "add_to_queue", lambda **kwargs: queued.append(kwargs))
+
+    job = make_job(language="group:pytest")
+    title = job["title"]
+    offers = {n: ["German Dub", "German Sub"] for n in (1, 2)}
+    monkeypatch.setattr(aw, "resolve_provider",
+                        lambda url: _fake_provider(title, job["series_url"], offers, _Counter()))
+    sub = _downloads() / "german-sub"
+    _touch_episode(sub / f"{title} Shippuden", f"{title} Shippuden", 1)
+    _touch_episode(sub / f"{title} (2002) [imdbid-tt1]", title, 2)
+
+    report = {}
+    with app.app_context():
+        aw._run_autosync_for_job(job, report=report)
+
+    assert report.get("ok") is True, report
+    assert report["episodes_local"] == 1
+    (item,) = queued
+    assert item["language"] == "German Dub"
+    assert len(item["episodes"]) == 2
+    assert item["replace_paths"] == {
+        f"{job['series_url']}/staffel-1/episode-2":
+            [str(sub / f"{title} (2002) [imdbid-tt1]" / f"{title} S01E002.mkv")],
+    }
+
+
 # ---------------------------------------------------------------------------
 # The poll loop runs what is due NOW, not what was due when the round began
 # ---------------------------------------------------------------------------

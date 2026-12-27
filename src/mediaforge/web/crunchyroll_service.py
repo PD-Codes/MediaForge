@@ -126,7 +126,10 @@ def _set_backoff_locked(kind: str) -> None:
 
 def _note_failure(kind: str) -> None:
     with _client_lock:
-        _set_backoff_locked(kind)
+        # Requests that were already running when the pause began failed for the
+        # same reason; counting each of them turned one block into six hours.
+        if time.time() >= _fail_until:
+            _set_backoff_locked(kind)
 
 
 def _note_exception(exc: BaseException) -> None:

@@ -230,7 +230,9 @@
   gap: 10px;
   padding: 14px 22px;
   border-bottom: 1px solid var(--border);
-}.settings-row:last-child {
+}
+.settings-row[hidden] { display: none; }
+.settings-row:last-child {
   border-bottom: none;
 }.settings-row input[type="text"],
 .settings-row input[type="password"] {

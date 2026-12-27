@@ -108,11 +108,16 @@ def notif_lang(username: str | None) -> str:
         return "en"
 
 
-def media_count_text(lang: str | None, count: int, is_movie: bool) -> str:
+def media_count_text(lang: str | None, count: int, is_movie: bool, reading: str = "") -> str:
     """"1 Episode" / "12 Episoden" / "Film" -- the one place that decides how
     a job's contents are named. A movie job is a single file and must never be
     called an episode or a series, and a one-episode job must not read
-    "Episode(n)"."""
+    "Episode(n)". *reading* is "manga" or "book" for those two."""
+    if reading == "manga":
+        return tr(lang, f"{count} Kapitel", f"{count} chapter" if count == 1 else f"{count} chapters")
+    if reading:
+        return tr(lang, "1 Buch" if count == 1 else f"{count} Bücher",
+                  "1 book" if count == 1 else f"{count} books")
     if is_movie:
         return tr(lang, "Film", "Movie")
     if count == 1:
@@ -174,6 +179,7 @@ def download_body_text(
     errors: int = 0,
     is_movie: bool = False,
     episode_range: str = "",
+    reading: str = "",
 ) -> str:
     """The notification body for one finished queue job -- the one place that
     decides how a completed/partial/failed/cancelled download is worded.
@@ -188,7 +194,7 @@ def download_body_text(
     A movie is a single file with no season/episode concept, so it never gets
     the marker suffix (see `media_count_text`).
     """
-    what = media_count_text(lang, count, is_movie)
+    what = media_count_text(lang, count, is_movie, reading)
     errs = error_count_text(lang, errors)
     name = title or tr(lang, "Unbekannt", "Unknown")
     detail = f" ({episode_range})" if episode_range and not is_movie else ""
@@ -483,7 +489,7 @@ def notify_webpush(
 
 def notify_discord(title: str, status: str, episode_count: int, errors: list,
                    is_movie: bool = False, lang: str | None = None,
-                   episode_range: str = "") -> None:
+                   episode_range: str = "", reading: str = "") -> None:
     if _get_setting("notif_discord_enabled", "1") == "0":
         return
     webhook_url = (
@@ -522,9 +528,9 @@ def notify_discord(title: str, status: str, episode_count: int, errors: list,
 
     # A movie is one file: name it, don't count it. Only episode jobs get a
     # number, and that number decides singular vs. plural.
-    if is_movie:
+    if is_movie or reading:
         count_field = {"name": tr(lang, "Inhalt", "Content"),
-                       "value": tr(lang, "Film", "Movie"), "inline": True}
+                       "value": media_count_text(lang, episode_count, is_movie, reading), "inline": True}
     else:
         count_field = {"name": tr(lang, "Episoden", "Episodes"),
                        "value": str(episode_count), "inline": True}
@@ -535,7 +541,8 @@ def notify_discord(title: str, status: str, episode_count: int, errors: list,
     # Which episodes, not just how many. Movies have no marker (see
     # episode_range_text), so the field simply doesn't appear for them.
     if episode_range and not is_movie:
-        fields.append({"name": tr(lang, "Folgen", "Episodes"),
+        fields.append({"name": tr(lang, "Kapitel", "Chapters") if reading == "manga"
+                       else tr(lang, "Folgen", "Episodes"),
                        "value": episode_range, "inline": True})
     if errors:
         lines = []
@@ -569,7 +576,8 @@ def notify_discord(title: str, status: str, episode_count: int, errors: list,
     threading.Thread(target=_send, daemon=True).start()
 
 
-def notify_discord_autosync(title: str, new_count: int, lang: str | None = None) -> None:
+def notify_discord_autosync(title: str, new_count: int, lang: str | None = None,
+                            reading: str = "") -> None:
     if _get_setting("notif_discord_enabled", "1") == "0":
         return
     webhook_url = (
@@ -586,6 +594,9 @@ def notify_discord_autosync(title: str, new_count: int, lang: str | None = None)
             "title":     title,
             "color":     0x5865F2,
             "fields":    [
+                {"name": tr(lang, "Neu", "New"),
+                 "value": media_count_text(lang, new_count, False, reading), "inline": True}
+                if reading else
                 {"name": tr(lang, "Neue Folge" if new_count == 1 else "Neue Folgen",
                             "New episode" if new_count == 1 else "New episodes"),
                  "value": str(new_count), "inline": True},
@@ -965,6 +976,7 @@ def notify_all(
     errors: list | None = None,
     is_movie: bool = False,
     episode_range: str = "",
+    reading: str = "",
 ) -> None:
     """Fan out one notification to every configured channel (WebPush,
     Telegram, Pushover, NTFY, WhatsApp, Discord), then to every third-party
@@ -1010,7 +1022,7 @@ def notify_all(
             # the language of the user this notification is about.
             _lang = notif_lang(username)
             if event == "on_autosync":
-                notify_discord_autosync(title=title, new_count=episode_count, lang=_lang)
+                notify_discord_autosync(title=title, new_count=episode_count, lang=_lang, reading=reading)
             elif event in ("on_sync_error", "on_disk_space_low", "on_sync_hold", "on_sync_resume"):
                 notify_discord_system(title=title, body=body, event=event)
             elif status is not None:
@@ -1022,6 +1034,7 @@ def notify_all(
                     is_movie=is_movie,
                     lang=_lang,
                     episode_range=episode_range,
+                    reading=reading,
                 )
         except Exception as exc:
             logger.error("[Notif] Discord notification failed: %s", exc, exc_info=True)
@@ -1043,6 +1056,7 @@ def notify_all(
                         errors=errors,
                         is_movie=is_movie,
                         episode_range=episode_range,
+                        reading=reading,
                     )
                 except Exception as exc:
                     logger.error("[Notif] Module channel '%s' failed: %s", _channel_id, exc, exc_info=True)
@@ -1063,6 +1077,7 @@ def notify_all(
                 errors=errors,
                 is_movie=is_movie,
                 episode_range=episode_range,
+                reading=reading,
             )
         except Exception as exc:
             logger.error("[Notif] Failed to fire module event hooks: %s", exc, exc_info=True)

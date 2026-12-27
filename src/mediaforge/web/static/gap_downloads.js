@@ -89,7 +89,11 @@
     return (catalogue.sources || []).filter(function (source) {
       const flag = enabled[source.id];
       const on = flag === undefined ? !!source.enabled : source.adult ? flag === "1" : flag !== "0";
-      return source.searchable !== false && on;
+      // Missing episodes are not in the manga of the same name.
+      const video = (source.media_types || ["series"]).some(function (type) {
+        return type !== "manga" && type !== "books";
+      });
+      return source.searchable !== false && on && video;
     }).sort(function (a, b) {
       const ia = order.indexOf(a.id), ib = order.indexOf(b.id);
       return (ia < 0 ? order.length : ia) - (ib < 0 ? order.length : ib);

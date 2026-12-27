@@ -128,8 +128,12 @@
       option.textContent = user.name;
       select.appendChild(option);
     });
+    function showState(info) {
+      if (state) state.textContent = (info.linked && !info.active)
+        ? T("player_pending") : (info.server || "");
+    }
     select.value = data.linked || "";
-    if (state) state.textContent = data.server || "";
+    showState(data);
     section.hidden = false;
 
     select.addEventListener("change", function () {
@@ -144,6 +148,8 @@
         // The home feed keeps its own copy of the rows, and "Continue
         // watching" is exactly what just changed source.
         if (typeof window.reloadHomeFeed === "function") window.reloadHomeFeed();
+        return fetch("/api/mediaplayer/users")
+          .then(function (r) { return r.json(); }).then(showState);
       }).catch(function (err) {
         toast(T("save_failed") + ": " + err.message);
       }).then(function () { select.disabled = false; });

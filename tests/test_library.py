@@ -512,3 +512,277 @@ def test_string_and_int_season_numbers_compare_equal(db, media_id):
     db.delete_calendar_episodes_except(media_id, [("1", "1"), ("1", "2")])
 
     assert _stored(db, media_id) == {(1, 1), (1, 2)}
+
+
+# ==========================================================================
+# Deleting, renaming or moving "a title" must never mean the library itself.
+#
+# "." passes a check for "..", "/" and "\\" and resolves to the base folder.
+# ==========================================================================
+@pytest.fixture()
+def shelf(library, monkeypatch, tmp_path):
+    """A library with language folders, a loose film and a second location."""
+    from mediaforge.web import db
+
+    root = library["root"]
+    (root / "german-dub" / "Dubbed").mkdir(parents=True)
+    (root / "german-dub" / "Dubbed" / "Dubbed - S01E01.mkv").write_bytes(b"x")
+    (root / "Film.mkv").write_bytes(b"x")
+    other = tmp_path / "other"
+    (other / "Elsewhere").mkdir(parents=True)
+    (other / "Elsewhere" / "Elsewhere - S01E01.mkv").write_bytes(b"x")
+    path_id = db.add_custom_path("Other", str(other))
+    yield {"root": root, "other": other, "path_id": path_id}
+    db.remove_custom_path(path_id)
+
+
+def _tree(*roots):
+    return sorted(str(p) for root in roots for p in root.rglob("*"))
+
+
+_NOT_A_TITLE = [".", "./", "a/..", "", "..", ". ", "..."]
+
+
+@pytest.mark.parametrize("folder", _NOT_A_TITLE)
+@pytest.mark.parametrize("lang_sep", ["0", "1"])
+def test_the_library_root_cannot_be_deleted_renamed_or_moved(
+        as_user, shelf, monkeypatch, tmp_path, folder, lang_sep):
+    from mediaforge.web import db
+
+    monkeypatch.setenv("MEDIAFORGE_LANG_SEPARATION", lang_sep)
+    client = as_user("admin")
+    before = _tree(shelf["root"], shelf["other"])
+    # Not created yet, so "target exists" cannot be what stops the move.
+    fresh = db.add_custom_path("Fresh", str(tmp_path / "fresh"))
+    try:
+        for place in ({}, {"custom_path_id": shelf["path_id"]}, {"lang_folder": "german-dub"}):
+            for extra in ({}, {"season": 1}, {"season": 1, "episode": 1}):
+                resp = client.post("/api/library/delete",
+                                   json={"folder": folder, **place, **extra})
+                assert resp.status_code in (400, 404), (place, extra)
+            for extra in ({}, {"season": 1, "episode": 1, "old_file": "Film.mkv"}):
+                resp = client.post("/api/library/rename",
+                                   json={"folder": folder, "new_name": "gone", **place, **extra})
+                assert resp.status_code in (400, 404), (place, extra)
+            resp = client.post("/api/library/move", json={
+                "folder": folder, "from_custom_path_id": place.get("custom_path_id"),
+                "to_custom_path_id": fresh, "lang_folder": place.get("lang_folder")})
+            assert resp.status_code in (400, 404), place
+    finally:
+        db.remove_custom_path(fresh)
+    assert _tree(shelf["root"], shelf["other"]) == before
+
+
+def test_a_drive_root_is_not_a_title_of_itself():
+    """The root of a file system is its own parent."""
+    from mediaforge.web.routes.library import _lib_title_path
+
+    with pytest.raises(ValueError):
+        _lib_title_path("/", ".")
+    assert _lib_title_path("/", "Show").name == "Show"
+
+
+def test_a_language_folder_is_not_a_title(as_user, shelf, monkeypatch):
+    """With language separation off it looks like one, and holds a library."""
+    monkeypatch.setenv("MEDIAFORGE_LANG_SEPARATION", "0")
+    client = as_user("admin")
+    before = _tree(shelf["root"], shelf["other"])
+    for action, extra in (("delete", {}), ("rename", {"new_name": "gone"}),
+                          ("move", {"to_custom_path_id": shelf["path_id"]})):
+        resp = client.post("/api/library/" + action, json={"folder": "german-dub", **extra})
+        assert resp.status_code in (400, 404), action
+    assert _tree(shelf["root"], shelf["other"]) == before
+
+
+def test_a_rename_stays_inside_its_title(as_user, shelf, monkeypatch):
+    monkeypatch.setenv("MEDIAFORGE_LANG_SEPARATION", "0")
+    resp = as_user("admin").post("/api/library/rename", json={
+        "folder": "Some Show", "season": 1, "episode": 1,
+        "old_file": "../german-dub/Dubbed/Dubbed - S01E01.mkv", "new_name": "x.mkv"})
+    assert resp.status_code == 400
+    assert (shelf["root"] / "german-dub" / "Dubbed" / "Dubbed - S01E01.mkv").is_file()
+
+
+def test_titles_can_still_be_renamed_moved_and_deleted(as_user, shelf, monkeypatch):
+    import time
+
+    client = as_user("admin")
+    root, other = shelf["root"], shelf["other"]
+
+    def _post(action, **body):
+        return client.post("/api/library/" + action, json=body)
+
+    monkeypatch.setenv("MEDIAFORGE_LANG_SEPARATION", "0")
+    assert _post("rename", folder="Some Show", new_name="My Show.").status_code == 200
+    assert _post("rename", folder="My Show.", season=1, episode=1,
+                 old_file="Some Show - S01E01.mkv", new_name="E1.mkv").status_code == 200
+    assert (root / "My Show." / "E1.mkv").is_file()
+    assert _post("delete", folder="Elsewhere", season=1, episode=1,
+                 custom_path_id=shelf["path_id"]).status_code == 200
+    assert not (other / "Elsewhere").exists() and other.is_dir()
+
+    for folder, moved in (("Film", other / "Film.mkv"),
+                          ("My Show.", other / "My Show." / "E1.mkv")):
+        job = _post("move", folder=folder, to_custom_path_id=shelf["path_id"]).get_json()
+        for _ in range(100):
+            status = client.get("/api/library/move_status/" + job["job_id"]).get_json()
+            if status["status"] in ("done", "error"):
+                break
+            time.sleep(0.05)
+        assert status["status"] == "done" and moved.is_file()
+
+    monkeypatch.setenv("MEDIAFORGE_LANG_SEPARATION", "1")
+    assert _post("rename", folder="Dubbed", new_name="D",
+                 lang_folder="german-dub").status_code == 200
+    assert _post("delete", folder="D").status_code == 200
+    assert (root / "german-dub").is_dir() and not (root / "german-dub" / "D").exists()
+
+
+# ==========================================================================
+# The manga shelf: the comic scanner's rows, listed for the locations that are
+# assigned to manga.
+# ==========================================================================
+def _manga_cbz(path, info=None):
+    import zipfile
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("001.jpg", b"\xff\xd8\xff\xe0page")
+        zf.writestr("002.jpg", b"\xff\xd8\xff\xe0page")
+        if info is not None:
+            fields = "".join("<%s>%s</%s>" % (k, v, k) for k, v in info.items())
+            zf.writestr("ComicInfo.xml", "<ComicInfo>%s</ComicInfo>" % fields)
+    return path
+
+
+def _scan(targets):
+    """_lib_do_scan(), but waiting for the app's own startup scan to finish
+    instead of being skipped because of it."""
+    from mediaforge.web.routes import library
+    with library._lib_scan_lock:
+        library._lib_do_scan_locked(targets, False)
+
+
+@pytest.fixture()
+def shelves(app, tmp_path):
+    """One location per combination of manga and comic, scanned."""
+    from mediaforge.web import db
+
+    roots = {"manga": tmp_path / "manga", "comic": tmp_path / "comic", "both": tmp_path / "both"}
+    # Three chapters collected in two volumes, one of them in a second language.
+    for number, volume in (("1", "1"), ("2", "1"), ("12.5", "2")):
+        _manga_cbz(roots["manga"] / "Blame" / ("Blame - Chapter %s.cbz" % number.zfill(3)),
+                   {"Series": "Blame", "Number": number, "Volume": volume})
+    _manga_cbz(roots["manga"] / "Blame" / "Blame - Chapter 002 [de].cbz")
+    _manga_cbz(roots["comic"] / "Batman" / "Batman 001.cbz", {"Series": "Batman", "Volume": "1"})
+    _manga_cbz(roots["comic"] / "Batman" / "Batman 002.cbz", {"Series": "Batman", "Volume": "2"})
+    _manga_cbz(roots["both"] / "Akira" / "Akira 001.cbz")
+
+    ids = {}
+    with app.app_context():
+        for name, root in roots.items():
+            db.add_custom_path("Pytest " + name, str(root),
+                               media_kinds="comic,manga" if name == "both" else name)
+        for row in db.get_custom_paths():
+            if row["name"].startswith("Pytest "):
+                ids[row["name"].split()[1]] = row["id"]
+        _scan([(name, ids[name], root) for name, root in roots.items()])
+    yield {"roots": roots, "ids": ids}
+    with app.app_context():
+        for path_id in ids.values():
+            db.remove_custom_path(path_id)
+
+
+def _shelf(client, kind):
+    data = client.get("/api/library?kind=" + kind).get_json()
+    return {s["series"]: s for loc in data["locations"] for s in loc["comics"]}
+
+
+def test_a_manga_location_is_on_the_manga_shelf_only(as_user, shelves):
+    client = as_user("admin")
+    assert set(_shelf(client, "manga")) == {"Blame", "Akira"}
+    assert set(_shelf(client, "comic")) == {"Batman", "Akira"}
+
+
+def test_manga_volumes_are_one_series_in_chapter_order(as_user, shelves):
+    client = as_user("admin")
+    data = client.get("/api/library?kind=manga").get_json()
+    blame = [s for loc in data["locations"] for s in loc["comics"] if s["series"] == "Blame"]
+    assert len(blame) == 1, "a volume is the book a chapter is in, not a series"
+    issues = blame[0]["issues"]
+    assert [(i["number"], i.get("volume")) for i in issues] == [
+        ("1", "1"), ("002", None), ("2", "1"), ("12.5", "2")]
+    assert blame[0]["volume"] == ""
+    # The language tag of the file name is a language, not a chapter title.
+    german = [i for i in issues if "[de]" in i["file"]][0]
+    assert german["language"] == "de" and "title" not in german
+
+
+def test_comic_volumes_stay_separate_runs(as_user, shelves):
+    data = as_user("admin").get("/api/library?kind=comic").get_json()
+    volumes = [s["volume"] for loc in data["locations"] for s in loc["comics"]
+               if s["series"] == "Batman"]
+    assert sorted(volumes) == ["1", "2"]
+
+
+def test_a_location_turned_into_manga_is_regrouped_by_its_next_scan(app, as_user, shelves):
+    from mediaforge.web import db
+    comic_id = shelves["ids"]["comic"]
+    with app.app_context():
+        db.update_custom_path(comic_id, media_kinds="manga")
+        _scan([("comic", comic_id, shelves["roots"]["comic"])])
+    assert _shelf(as_user("admin"), "manga")["Batman"]["issue_count"] == 2
+
+
+def test_manga_counters_and_status(as_user, shelves):
+    client = as_user("admin")
+    counts = client.get("/api/library/overview").get_json()["counts"]
+    assert (counts["manga"]["primary"], counts["manga"]["secondary"]) == (2, 5)
+    assert counts["manga"]["size"] > 0
+    assert (counts["comic"]["primary"], counts["comic"]["secondary"]) == (3, 3)
+    status = client.get("/api/library/status?kind=manga").get_json()
+    assert status["is_scanning"] is False and status["last_updated"] > 0
+    assert client.get("/api/library?kind=music").status_code == 400
+
+
+def test_a_changed_manga_file_is_not_a_video_update(app, shelves):
+    from mediaforge.web import db
+    from mediaforge.web.routes import library
+    manga_id, root = shelves["ids"]["manga"], shelves["roots"]["manga"]
+    with app.app_context():
+        db.update_custom_path(manga_id, media_kinds="video,manga")
+        assert library._lib_apply_partial(
+            str(manga_id), "manga", manga_id, root,
+            [str(root / "Blame" / "Blame - Chapter 001.cbz")], False) is False
+
+
+def test_the_manga_page_is_there_and_music_is_still_planned(as_user):
+    client = as_user("admin")
+    manga = client.get("/library/manga")
+    assert manga.status_code == 200
+    html = manga.get_data(as_text=True)
+    assert 'libPageKind = "manga"' in html and "library_comics.js" in html
+    assert 'libPageKind = "comic"' in client.get("/library/comics").get_data(as_text=True)
+    assert "libPageKind" not in client.get("/library/music").get_data(as_text=True)
+    kinds = {k["slug"]: k for k in client.get("/api/library/kinds").get_json()["kinds"]}
+    assert kinds["manga"]["available"] and kinds["manga"]["scans"]
+    assert not kinds["music"]["available"] and not kinds["music"]["scans"]
+
+
+@pytest.mark.parametrize("where, info, rtl, strip", [
+    ("comic", {"Manga": "YesAndRightToLeft"}, True, False),
+    ("manga", {"Manga": "No"}, False, False),
+    ("manga", {"Manga": "Yes"}, False, False),
+    ("manga", {"Manga": "Unknown"}, True, False),
+    ("manga", None, True, False),
+    ("comic", None, False, False),
+    ("both", None, False, False),
+    ("manga", {"Manga": "No", "Format": "Web Comic"}, False, True),
+])
+def test_reading_direction_and_strip_of_a_file(as_user, shelves, where, info, rtl, strip):
+    client = as_user("admin")
+    path = _manga_cbz(shelves["roots"][where] / "Probe" / "Probe 001.cbz", info)
+    # The second answer comes from the page-list memo.
+    for _ in range(2):
+        data = client.get("/api/library/comic/pages", query_string={"path": str(path)}).get_json()
+        assert data["ok"] and data["count"] == 2
+        assert (data["rtl"], data["strip"]) == (rtl, strip)

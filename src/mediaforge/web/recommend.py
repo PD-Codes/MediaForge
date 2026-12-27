@@ -77,42 +77,48 @@ def _library_title_name(title: dict) -> str:
     return str(title.get("folder") or title.get("title") or title.get("name") or "")
 
 
+def _library_titles(scope=("*",)) -> list[dict]:
+    """Every cached library title in the locations *scope* allows."""
+    from .db import get_all_library_cache_shared
+    from .groups import scope_allows
+    from .routes.library import lib_iter_cached_titles
+    return [title
+            for key, entry in (get_all_library_cache_shared() or {}).items()
+            if scope_allows(scope, key)
+            for title in lib_iter_cached_titles((entry or {}).get("data"))]
+
+
 def _library_index() -> dict:
     """``file_path -> {title, genres, poster, ...}`` from the library cache.
 
     Built once per request rather than queried per progress row: a household
     with a few hundred progress entries would otherwise do a few hundred
-    lookups to render one row.
+    lookups to render one row. Limited to what the library page would show
+    this account (its location scope and age limit).
     """
     index: dict[str, dict] = {}
     try:
-        from .db import get_all_library_cache_shared
-        from .routes.library import lib_iter_cached_titles
-    except Exception:
-        return index
-
-    try:
-        for _key, entry in (get_all_library_cache_shared() or {}).items():
-            data = (entry or {}).get("data") or {}
-            for title in lib_iter_cached_titles(data):
-                # A scanned title is {"folder", "seasons": {skey: [episode,
-                # ...]}, ...}. This used to read "episodes"/"title"/"name",
-                # which no library title has, so the index was always empty
-                # and "Because you watched" never showed up. The folder name
-                # is also the key the TMDB cache knows the title under.
-                name = _library_title_name(title)
-                episodes = list(title.get("episodes") or [])
-                for season_eps in (title.get("seasons") or {}).values():
-                    episodes.extend(season_eps or [])
-                for episode in episodes:
-                    path = episode.get("path") or episode.get("file_path")
-                    if path:
-                        index[str(path)] = {
-                            "title": name,
-                            "poster": title.get("poster") or title.get("poster_url") or "",
-                            "series_url": title.get("url") or "",
-                            "total_episodes": title.get("total_episodes") or 0,
-                        }
+        from .age_gate import filter_library_titles
+        from .routes.library import lib_current_scope
+        for title in filter_library_titles(_library_titles(lib_current_scope())):
+            # A scanned title is {"folder", "seasons": {skey: [episode,
+            # ...]}, ...}. This used to read "episodes"/"title"/"name",
+            # which no library title has, so the index was always empty
+            # and "Because you watched" never showed up. The folder name
+            # is also the key the TMDB cache knows the title under.
+            name = _library_title_name(title)
+            episodes = list(title.get("episodes") or [])
+            for season_eps in (title.get("seasons") or {}).values():
+                episodes.extend(season_eps or [])
+            for episode in episodes:
+                path = episode.get("path") or episode.get("file_path")
+                if path:
+                    index[str(path)] = {
+                        "title": name,
+                        "poster": title.get("poster") or title.get("poster_url") or "",
+                        "series_url": title.get("url") or "",
+                        "total_episodes": title.get("total_episodes") or 0,
+                    }
     except Exception as exc:
         logger.debug("[Recommend] Could not index the library: %s", exc)
     return index
@@ -280,8 +286,8 @@ def _norm(title) -> str:
     return str(title or "").strip().lower()
 
 
-def _owned_titles() -> set[str]:
-    """Every title the library already holds, normalised.
+def _owned_titles(scope=("*",)) -> set[str]:
+    """Every title the library (or its part inside *scope*) holds, normalized.
 
     This is the only thing standing between "could be for you" and
     recommending the show sitting one folder over, so it is deliberately
@@ -291,20 +297,13 @@ def _owned_titles() -> set[str]:
     """
     owned: set[str] = set()
     try:
-        from .db import get_all_library_cache_shared
-        from .routes.library import lib_iter_cached_titles
-    except Exception:
-        return owned
-    try:
-        for _key, entry in (get_all_library_cache_shared() or {}).items():
-            data = (entry or {}).get("data") or {}
-            for title in lib_iter_cached_titles(data):
-                # "folder" -- see _library_index(): without it nothing was
-                # ever owned, so "For you" was empty without a linked media
-                # server and never excluded what the library already holds.
-                name = _norm(_library_title_name(title))
-                if name:
-                    owned.add(name)
+        for title in _library_titles(scope):
+            # "folder" -- see _library_index(): without it nothing was
+            # ever owned, so "For you" was empty without a linked media
+            # server and never excluded what the library already holds.
+            name = _norm(_library_title_name(title))
+            if name:
+                owned.add(name)
     except Exception as exc:
         logger.debug("[Recommend] Could not read owned titles: %s", exc)
     return owned
@@ -328,13 +327,8 @@ def _seed_titles() -> set[str]:
     it did before this existed.
     """
     try:
-        from flask import session as _session
-        from .db import get_user_ui_prefs
         from . import mediaplayer
-        uid = _session.get("user_id")
-        linked = ""
-        if uid is not None:
-            linked = str((get_user_ui_prefs(uid) or {}).get("mediaplayer_user") or "").strip()
+        linked = mediaplayer.linked_user()
         if linked and mediaplayer.is_configured():
             # since_ts=0: the whole history, same breadth as the local
             # library scan below, which has no time window either.
@@ -346,7 +340,11 @@ def _seed_titles() -> set[str]:
                     return names
     except Exception as exc:
         logger.debug("[Recommend] Could not read mediaplayer watch stats: %s", exc)
-    return _owned_titles()
+    # Suggestions name the titles they came from, so only titles from the
+    # locations this account may see count here.
+    from .routes.library import lib_current_scope
+    scope = lib_current_scope()
+    return _owned_titles() if "*" in scope else _owned_titles(scope)
 
 
 def _cached_tmdb_entries(owned: set[str]) -> list[tuple[str, dict]]:
@@ -490,8 +488,8 @@ def for_you(username: str, limit: int = MAX_ROW, hero: int = 5, shuffle: bool = 
     render immediately, and that budget buys at most five lookups a day.
 
     ``username`` is accepted for symmetry with the other rows (and for the
-    per-user memo the route keeps); the library is household-wide, so it does
-    not change the result today.
+    per-user memo the route keeps); it does not change the result itself. The
+    session's library scope and age limit do.
 
     ``shuffle`` is the Discover tab's "Shuffle" button (``?refresh=1`` on the
     route). Candidates are otherwise always the same fixed top-N by score, so
@@ -499,6 +497,7 @@ def for_you(username: str, limit: int = MAX_ROW, hero: int = 5, shuffle: bool = 
     button visibly did nothing. Sampling from a capped top-scoring pool
     instead keeps "still relevant" while actually varying the result.
     """
+    from .age_gate import ceiling, filter_tmdb_cards, permits
     from .db import get_setting
     import time as _time
 
@@ -562,6 +561,7 @@ def for_you(username: str, limit: int = MAX_ROW, hero: int = 5, shuffle: bool = 
         logger.debug("[Recommend] Could not build loose exclude set: %s", exc)
         _loose = None
 
+    age_limit = ceiling()
     candidates: dict[int, dict] = {}
     # Titles whose cached payload carries no recommendations at all. A missing
     # key means the row predates the field and was never enriched; an empty
@@ -571,6 +571,8 @@ def for_you(username: str, limit: int = MAX_ROW, hero: int = 5, shuffle: bool = 
     never_enriched: list[str] = []
     empty_result: list[str] = []
     for seed_title, data in entries:
+        if age_limit is not None and not permits(data, age_limit):
+            continue        # it would be named as the reason for a suggestion
         recs = data.get("recommendations")
         if not recs:
             (empty_result if isinstance(recs, list) else never_enriched).append(seed_title)
@@ -618,6 +620,9 @@ def for_you(username: str, limit: int = MAX_ROW, hero: int = 5, shuffle: bool = 
             (never_enriched + empty_result)[:FORYOU_TOPUP_MAX],
             api_key, get_setting("cineinfo_country", "DE"), _current_ui_lang())
 
+    if age_limit is not None:
+        candidates = {c["tmdb_id"]: c
+                      for c in filter_tmdb_cards(list(candidates.values()), age_limit)}
     if not candidates:
         return out
 

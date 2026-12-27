@@ -27,8 +27,10 @@ from ..media_types import VIDEO_EXTS
 from ..media_kinds import ALL_SLUGS
 from ..media_kinds import DEFAULT_KINDS_CSV
 from ..media_kinds import KIND_BOOK
-from ..media_kinds import KIND_COMIC
+from ..media_kinds import COMIC_SHELF_SLUGS
 from ..media_kinds import KIND_VIDEO
+from ..media_kinds import SCANNABLE_SLUGS
+from ..media_kinds import is_manga_only
 from ..media_kinds import parse_kinds
 from ..media_kinds import MEDIA_KINDS
 from ..media_kinds import get_kind_by_url
@@ -1083,7 +1085,7 @@ def _lib_apply_partial(path_key, label, cp_id, base, changed_paths, lang_sep):
            or Path(p).name.lower() in BOOK_SIDECAR_NAMES
            for p in (changed_paths or ())):
         kinds = _lib_kinds_for(cp_id)
-        if KIND_BOOK in kinds or KIND_COMIC in kinds:
+        if KIND_BOOK in kinds or any(k in kinds for k in COMIC_SHELF_SLUGS):
             return False
 
     cache = get_all_library_cache().get(path_key) or {}
@@ -1196,7 +1198,7 @@ def _lib_scan_books_safe(base_path, label):
         return []
 
 
-def _lib_scan_comics_safe(base_path, label, previous=None):
+def _lib_scan_comics_safe(base_path, label, previous=None, manga=False):
     """Run the comic pass for one location, swallowing its failures.
 
     Same isolation as the book pass and for the same reason: a single
@@ -1208,7 +1210,7 @@ def _lib_scan_comics_safe(base_path, label, previous=None):
     scan_comics() to take unchanged files over from.
     """
     try:
-        return scan_comics(base_path, previous=previous)
+        return scan_comics(base_path, previous=previous, manga=manga)
     except Exception:
         logger.exception("[LibraryScan] Comic scan of %s (%s) failed", base_path, label)
         return []
@@ -1327,7 +1329,7 @@ def _lib_queue_comic_covers(series_list):
     `comic_auto_prepare_all` below, and it is off by default because it costs
     real time and disk.
 
-    Called from the scan AND from every /api/library?kind=comic request. Only
+    Called from the scan AND from every /api/library?kind=comic|manga request. Only
     the scan used to call it, so a library that had already been indexed never
     got a single cover: the work was queued exactly once, at a moment that had
     already passed. The worker de-duplicates, so calling it on every shelf
@@ -1452,7 +1454,8 @@ def _lib_do_scan_locked(targets, lang_sep):
     old_cache_lookup = {}
     # path_key -> the comic rows of the last scan, which scan_comics() takes
     # unchanged files over from. Only rows of the current scanner version:
-    # older ones do not say whether their ComicInfo.xml was ever read.
+    # older ones do not say whether their ComicInfo.xml was ever read. Stored
+    # with the location's kinds at that time: manga rows are read differently.
     old_comics = {}
     try:
         cache = get_all_library_cache()
@@ -1461,7 +1464,7 @@ def _lib_do_scan_locked(targets, lang_sep):
                 data = entry["data"]
                 if (isinstance(data, dict) and data.get("comics")
                         and data.get("comics_version") == COMICS_FORMAT_VERSION):
-                    old_comics[pk] = data["comics"]
+                    old_comics[pk] = (is_manga_only(data.get("media_kinds")), data["comics"])
                 t_list = []
                 if data.get("titles"):
                     t_list.extend(data["titles"])
@@ -1498,7 +1501,9 @@ def _lib_do_scan_locked(targets, lang_sep):
         kinds = kinds_map.get(path_key) or parse_kinds(None)
         want_video = KIND_VIDEO in kinds
         want_books = KIND_BOOK in kinds
-        want_comics = KIND_COMIC in kinds
+        want_comics = any(k in kinds for k in COMIC_SHELF_SLUGS)
+        manga_only = is_manga_only(kinds)
+        was_manga_only, old_rows = old_comics.get(path_key, (manga_only, None))
 
         # An unreachable location must not overwrite its cache with "empty".
         # _lib_scan_base() returns [] for a path it cannot read, and caching
@@ -1536,7 +1541,10 @@ def _lib_do_scan_locked(targets, lang_sep):
             # Language separation does not apply: a book has no dub track, so
             # the same list is stored for both shapes.
             loc_books = _lib_scan_books_safe(base_path, label) if want_books else []
-            loc_comics = (_lib_scan_comics_safe(base_path, label, old_comics.get(path_key))
+            loc_comics = (_lib_scan_comics_safe(
+                              base_path, label,
+                              old_rows if was_manga_only == manga_only else None,
+                              manga=manga_only)
                           if want_comics else [])
             if loc_books:
                 _lib_queue_book_covers(loc_books)
@@ -1699,6 +1707,16 @@ def _lib_resolved_bases(targets):
     return bases
 
 
+def lib_in_manga_only_location(resolved):
+    """True if *resolved* lies in a location that feeds the manga shelf and not
+    the comic shelf. Locations can nest; the innermost one decides."""
+    inside = [(len(base.parts), cp_id)
+              for cp_id, base in _lib_resolved_bases(_lib_build_scan_targets())
+              if resolved.is_relative_to(base)]
+    return bool(inside) and is_manga_only(
+        _lib_kinds_for(max(inside, key=lambda entry: entry[0])[1]))
+
+
 def _lib_invalidate_paths(*paths):
     """Mark only the locations that hold *paths* as stale.
 
@@ -1791,6 +1809,19 @@ def _lib_assert_within_root(path, root):
     resolved_root = _P(root).resolve()
     resolved.relative_to(resolved_root)  # raises ValueError if outside
     return resolved
+
+
+def _lib_title_path(base, folder):
+    """Resolve the title *folder* of *base*; raises ValueError unless it is a
+    direct child. Containment alone lets "." through, which is *base* itself.
+    A language folder is refused as well: it holds a library, not a title."""
+    from pathlib import Path as _P
+    root = _P(base).resolve()
+    path = _lib_assert_within_root(root / folder, root)
+    # A drive root is its own parent, hence the extra comparison.
+    if path == root or path.parent != root or path.name.lower() in LANG_FOLDERS:
+        raise ValueError("not a title folder")
+    return path
 
 
 def _lib_move_resolve_base(cp_id):
@@ -2001,8 +2032,9 @@ def _lib_overview_counts():
     cache = get_all_library_cache_shared() or {}
     scope = lib_current_scope()
 
-    titles = episodes = books = series = issues = 0
-    video_size = book_size = comic_size = 0
+    titles = episodes = books = 0
+    video_size = book_size = 0
+    comic_shelves = {k: {"primary": 0, "secondary": 0, "size": 0} for k in COMIC_SHELF_SLUGS}
 
     for path_key, entry in cache.items():
         kinds = kinds_map.get(path_key)
@@ -2024,19 +2056,21 @@ def _lib_overview_counts():
             for book in data.get("books") or []:
                 books += 1
                 book_size += int(book.get("total_size") or 0)
-        if KIND_COMIC in kinds:
+        for kind, shelf in comic_shelves.items():
+            if kind not in kinds:
+                continue
             # A comic tile counts series first and issues second, the way the
             # shelf is grouped -- "12 series" is what a reader recognises,
             # "1,480 issues" is the detail under it.
-            for entry in data.get("comics") or []:
-                series += 1
-                issues += int(entry.get("issue_count") or 0)
-                comic_size += int(entry.get("total_size") or 0)
+            for series in data.get("comics") or []:
+                shelf["primary"] += 1
+                shelf["secondary"] += int(series.get("issue_count") or 0)
+                shelf["size"] += int(series.get("total_size") or 0)
 
     return {
         KIND_VIDEO: {"primary": titles, "secondary": episodes, "size": video_size},
         KIND_BOOK:  {"primary": books,  "secondary": 0,        "size": book_size},
-        KIND_COMIC: {"primary": series, "secondary": issues,   "size": comic_size},
+        **comic_shelves,
     }
 
 
@@ -2232,7 +2266,7 @@ def register_library_routes(app):
     def api_library():
         """Return one library's listing across the scan targets that feed it,
         triggering an initial background scan for any of them that has never
-        been scanned yet. GET /api/library?kind=video|book.
+        been scanned yet. GET /api/library?kind=video|book|comic|manga.
 
         `kind` defaults to "video" so the callers that predate the split --
         static/syncplay_page.js's inline library loader, and any third-party
@@ -2245,7 +2279,7 @@ def register_library_routes(app):
 
         Called from static/library_core.js's `libFetch()`."""
         kind = (request.args.get("kind") or KIND_VIDEO).strip().lower()
-        if kind not in (KIND_VIDEO, KIND_BOOK, KIND_COMIC):
+        if kind not in SCANNABLE_SLUGS:
             return jsonify({"error": "unknown media kind"}), 400
 
         lang_sep = os.environ.get("MEDIAFORGE_LANG_SEPARATION", "0") == "1"
@@ -2328,7 +2362,7 @@ def register_library_routes(app):
                         needs_initial_scan.append((label, cp_id, base_path))
                     if kind == KIND_BOOK:
                         _lib_queue_book_covers(data.get("books") or [])
-                    if kind == KIND_COMIC:
+                    if kind in COMIC_SHELF_SLUGS:
                         # Before the covers: this corrects what the shelf shows
                         # about rows it is about to render.
                         _lib_refresh_comic_conversion_state(data.get("comics") or [])
@@ -2395,7 +2429,7 @@ def register_library_routes(app):
 
         Called from static/library_core.js's `libIdlePoll()`/`libPollScan()`.
 
-        Optional `?kind=video|book|comic` limits both values to the locations
+        Optional `?kind=video|book|comic|manga` limits both values to the locations
         that feed that library (and that the caller may see), exactly like
         /api/library?kind=. Without it a running book scan kept the video
         page's scan poll alive -- and that poll re-downloaded the full
@@ -2405,7 +2439,7 @@ def register_library_routes(app):
         # listing (several MB on a large library) for two numbers.
         cache = get_library_cache_status()
         kind = (request.args.get("kind") or "").strip().lower()
-        if kind in (KIND_VIDEO, KIND_BOOK, KIND_COMIC):
+        if kind in SCANNABLE_SLUGS:
             kinds_map = _lib_kinds_map()
             keys = {_lib_path_key(t[1]) for t in _lib_scoped_targets()
                     if kind in (kinds_map.get(_lib_path_key(t[1])) or [])}
@@ -2721,10 +2755,10 @@ def register_library_routes(app):
 
         deleted = 0
         for base in bases:
-            title_path = base / folder
-            # Verify resolved path stays within the allowed base (blocks symlink escapes)
+            # Must be a title folder of this base, not the base itself
+            # (also blocks symlink escapes)
             try:
-                title_path = _lib_assert_within_root(title_path, base)
+                title_path = _lib_title_path(base, folder)
             except ValueError:
                 continue
             if not title_path.is_dir():
@@ -2998,7 +3032,7 @@ def register_library_routes(app):
         base = base.resolve()
 
         try:
-            title_path = _lib_assert_within_root(base / folder, base)
+            title_path = _lib_title_path(base, folder)
         except ValueError:
             return jsonify({"error": "Path traversal detected"}), 400
 
@@ -3011,7 +3045,7 @@ def register_library_routes(app):
                 # Try without Staffel prefix — flat layout
                 season_path = title_path
             try:
-                src = _lib_assert_within_root(season_path / old_file, base)
+                src = _lib_assert_within_root(season_path / old_file, title_path)
             except ValueError:
                 return jsonify({"error": "Path traversal detected"}), 400
             if not src.is_file():
@@ -3066,9 +3100,8 @@ def register_library_routes(app):
             from_base = from_base / lang_folder
             to_base   = to_base   / lang_folder
 
-        src = (from_base / folder).resolve()
         try:
-            src.relative_to(from_base.resolve())
+            src = _lib_title_path(from_base, folder)
         except ValueError:
             return jsonify({"error": "Path traversal detected"}), 400
 

@@ -704,21 +704,21 @@ def veev_calls(monkeypatch):
 def test_mislabeled_veev_link_is_still_routed_to_veev(tmp_path, veev_calls):
     """Label says VOE, host says veev.to -- the host wins."""
     ep = _FakeEpisode("https://veev.to/e/abc123", "VOE", tmp_path)
-    assert _download_via_hoster(ep) is True
-    assert veev_calls and veev_calls[0][0] == "https://veev.to/e/abc123"
+    assert _download_via_hoster(ep, tmp_path / "raw.mkv") is True
+    assert veev_calls and veev_calls[0][:2] == ("https://veev.to/e/abc123", tmp_path / "raw.mkv")
 
 
 def test_label_suffixes_do_not_break_the_match(tmp_path, veev_calls):
     """FilmPalast spells it "VeeV HD"; with an unknown host only the label is
     left, so the suffix must not defeat the comparison."""
     ep = _FakeEpisode("https://mirror.invalid/e/abc", "VeeV HD", tmp_path)
-    assert _download_via_hoster(ep) is True
+    assert _download_via_hoster(ep, tmp_path / "raw.mkv") is True
     assert len(veev_calls) == 1
 
 
 def test_other_hosters_fall_through_to_the_shared_pipeline(tmp_path, veev_calls):
     ep = _FakeEpisode("https://voe.sx/e/abc123", "VOE", tmp_path)
-    assert _download_via_hoster(ep) is False
+    assert _download_via_hoster(ep, tmp_path / "raw.mkv") is False
     assert veev_calls == []
 
 
@@ -2147,3 +2147,216 @@ def test_the_queue_poster_falls_back_to_a_movie_only_providers_class():
         cls = getattr(prov, "series_cls", None) or getattr(prov, "episode_cls", None)
         assert cls is not None, prov.name
         assert any(hasattr(cls, a) for a in _POSTER_ATTRS), prov.name
+
+
+# ── MegaKino through the four detail routes ─────────────────────────────────
+# A season and a movie share one URL form, so only the page can tell them
+# apart -- and the registry files both under the movie provider.
+def _mk_routes(client, url):
+    out = {}
+    for name in ("series", "seasons", "episodes"):
+        resp = client.get("/api/" + name, query_string={"url": url})
+        assert resp.status_code == 200, (name, resp.get_json())
+        out[name] = resp.get_json()
+    return out
+
+
+@pytest.fixture()
+def mk_client(mk, as_user, monkeypatch):
+    from mediaforge.web.routes import search as S
+    # Every hoster answers: this is about which ones are found, not reachable.
+    monkeypatch.setattr(S, "_probe_cached", lambda redirect, label: (True, redirect))
+    mk({"/serials/6406-reacher-4-staffel.html": _SERIES_HTML,
+        "/films/6420-exit-8.html": _MOVIE_HTML})
+    return as_user("user")
+
+
+def test_a_megakino_season_url_opens_as_a_series(mk_client):
+    url = _MK_BASE + "/serials/6406-reacher-4-staffel.html"
+    got = _mk_routes(mk_client, url)
+
+    assert got["series"]["title"] == "Reacher"
+    assert not got["series"].get("is_movie")
+    assert got["seasons"]["seasons"] == [{
+        "url": url, "season_number": 4, "episode_count": 2, "are_movies": False}]
+    urls = [e["url"] for e in got["episodes"]["episodes"]]
+    assert urls == [url + "?episode=1", url + "?episode=2"]
+    hosters = mk_client.get("/api/providers", query_string={"url": urls[1]}).get_json()
+    assert "VOE" in hosters["providers"]["German Dub"]
+
+    # An episode URL still opens its season, under the season's own URL.
+    again = _mk_routes(mk_client, urls[1])
+    assert again["series"]["url"] == url
+    assert again["seasons"] == got["seasons"] and again["episodes"] == got["episodes"]
+
+
+def test_a_megakino_movie_url_still_opens_as_a_movie(mk_client):
+    url = _MK_BASE + "/films/6420-exit-8.html"
+    got = _mk_routes(mk_client, url)
+
+    assert got["series"]["is_movie"] is True and got["series"]["url"] == url
+    assert set(got["series"]["available_providers"]) == {"VOE", "GXPlayer"}
+    assert got["seasons"]["seasons"][0]["is_single_movie"] is True
+    assert [e["url"] for e in got["episodes"]["episodes"]] == [url]
+    hosters = mk_client.get("/api/providers", query_string={"url": url}).get_json()
+    assert "VOE" in hosters["providers"]["German Dub"]
+
+
+def test_a_megakino_season_job_is_not_worded_as_a_movie(mk):
+    from mediaforge.web.queue_worker import _is_movie_url
+
+    mk({"/serials/6406-reacher-4-staffel.html": _SERIES_HTML,
+        "/films/6420-exit-8.html": _MOVIE_HTML})
+    assert _is_movie_url(_MK_BASE + "/serials/6406-reacher-4-staffel.html") is False
+    assert _is_movie_url(_MK_BASE + "/films/6420-exit-8.html") is True
+    # Page unreadable: the season marker in the slug decides.
+    mk({})
+    assert _is_movie_url(_MK_BASE + "/crime/4692-the-penguin-staffel-1.html") is False
+    assert _is_movie_url(_MK_BASE + "/films/1-other.html") is True
+
+
+# ── Who may use a pasted site URL ───────────────────────────────────────────
+_HANIME = "https://hanime.tv/videos/hentai/some-show"
+_NINE = "https://9anime.or.at/anime/some-show"
+_FILM = "https://filmpalast.to/stream/some-film"
+
+_GATED_ROUTES = [
+    ("GET", "/api/series", "url"), ("GET", "/api/seasons", "url"),
+    ("GET", "/api/episodes", "url"), ("GET", "/api/providers", "url"),
+    ("POST", "/api/stream/start-source", "episode_url"),
+    ("POST", "/api/stream/start-proxy", "episode_url"),
+    ("POST", "/api/stream/probe-source", "episode_url"),
+    ("POST", "/api/veev/check", "episode_url"),
+]
+
+
+@pytest.fixture()
+def gate(client, users, monkeypatch):
+    """ask(role, url, **settings) -> {route: code of the 403, or None}.
+
+    Everything behind the gate is replaced by an exception, so a route that
+    got past it answers its own error -- and never reaches the network."""
+    from mediaforge.web import db
+    from mediaforge.web.routes import search as S, stream as ST
+
+    def _past_the_gate(*a, **k):
+        raise RuntimeError("past the gate")
+
+    for mod, names in ((S, ("movie_only_provider_for", "resolve_provider", "series_url_for",
+                            "_is_hanime_url", "_megakino_watch", "_veev_cached")),
+                       (ST, ("resolve_provider",))):
+        for name in names:
+            monkeypatch.setattr(mod, name, _past_the_gate)
+    monkeypatch.setitem(client.application.config, "PROPAGATE_EXCEPTIONS", False)
+    touched = []
+
+    def _ask(role, url, **settings):
+        for key, value in settings.items():
+            touched.append(key)
+            db.set_setting(key, value)
+        ok, err = db.update_user_role(users["user"], role)
+        assert ok, err
+        with client.session_transaction() as sess:
+            sess.update(user_id=users["user"], user_name="test-user", user_role=role)
+        out = {}
+        for method, path, param in _GATED_ROUTES:
+            if method == "GET":
+                resp = client.get(path, query_string={param: url})
+            else:
+                resp = client.post(path, json={param: url, "provider": "VOE"})
+            out[path] = resp.get_json(silent=True).get("code") if resp.status_code == 403 else None
+        return out
+
+    yield _ask
+    db.update_user_role(users["user"], "user")
+    conn = db.get_db()
+    try:
+        conn.executemany("DELETE FROM app_settings WHERE key = ?", [(k,) for k in touched])
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("role, url, settings, code", [
+    # Adult source: opt-in, and never for a kids account.
+    ("kids", _HANIME, {"source_enabled_hanime": "1"}, "age_limited"),
+    ("kids", _HANIME + "?ep=1", {"source_enabled_hanime": "0"}, "age_limited"),
+    ("user", _HANIME, {"source_enabled_hanime": "0"}, "source_disabled"),
+    ("user", _HANIME, {"source_enabled_hanime": "1"}, None),
+    # Opt-in source, off until somebody turns it on.
+    ("user", _NINE, {}, "source_disabled"),
+    ("user", _NINE, {"source_enabled_nineanime": "1"}, None),
+    # Any other source follows the search box: gone only when hidden there too.
+    ("user", _FILM, {"source_enabled_filmpalast": "0", "sources_hide_in_search": "1"},
+     "source_disabled"),
+    ("user", _FILM, {"source_enabled_filmpalast": "0"}, None),
+    ("user", "https://megakino16.com/films/1-x.html",
+     {"source_enabled_megakino": "0", "sources_hide_in_search": "1"}, "source_disabled"),
+    ("user", "https://serienstream.to/serie/x",
+     {"source_enabled_sto": "0", "sources_hide_in_search": "1"}, "source_disabled"),
+    # Switched on: nobody is refused, a kids account included.
+    ("user", _FILM, {}, None),
+    ("kids", _FILM, {}, None),
+    # Not one of our sites: the route's own error, as before.
+    ("kids", "https://nothing.invalid/x", {}, None),
+])
+def test_a_pasted_url_obeys_the_source_switch_and_the_age_limit(gate, role, url, settings, code):
+    assert gate(role, url, **settings) == {path: code for _m, path, _p in _GATED_ROUTES}
+
+
+def test_a_switched_off_source_cannot_be_queued_either(as_user, app):
+    """Whatever starts a download asks, not only the download button."""
+    from mediaforge.web import db
+
+    client = as_user("user")
+    fine = "https://aniworld.to/anime/stream/harmless"
+    done = db.add_to_queue("T", _HANIME, [_HANIME], "German Sub", "VOE", "test-user")
+    other = db.add_to_queue("T", fine, [fine], "German Sub", "VOE", "test-user")
+    entry = db.add_download_history("T", series_url=_HANIME, episode_url=_HANIME,
+                                    username="test-user", status="failed")
+    for queue_id in (done, other):
+        db.set_queue_status(queue_id, "completed")
+    attempts = {
+        "series": ("/api/download", {"series_url": _HANIME, "episodes": [fine]}),
+        "episode": ("/api/download", {"series_url": fine, "episodes": [fine, _HANIME]}),
+        "restart": ("/api/queue/%d/restart" % done, {}),
+        "one episode": ("/api/queue/%d/retry-episode" % done, {"url": _HANIME}),
+        "history": ("/api/history/%d/retry" % entry, {}),
+        "direct link": ("/api/direct-link/probe", {"url": _HANIME}),
+        "direct download": ("/api/direct-link/download", {"url": _HANIME}),
+    }
+    got = {}
+    for name, (path, body) in attempts.items():
+        resp = client.post(path, json=body)
+        got[name] = (resp.status_code, (resp.get_json(silent=True) or {}).get("code"))
+    assert got == {name: (403, "source_disabled") for name in attempts}
+
+    bulk = client.post("/api/queue/bulk", json={"action": "retry", "ids": [done]}).get_json()
+    assert db.get_queue_item(done)["status"] == "completed", bulk
+    # A retry is for the row's own episodes, not a way to queue any URL.
+    resp = client.post("/api/queue/%d/retry-episode" % other, json={"url": fine + "/staffel-9"})
+    assert resp.status_code == 400
+    # Auto-Sync jobs are for admins, who are asked just the same.
+    resp = as_user("admin").post("/api/autosync", json={"title": "T", "series_url": _HANIME})
+    assert resp.get_json()["code"] == "source_disabled"
+
+
+@pytest.mark.parametrize("role, adult, enabled, code", [
+    ("user", False, "1", None), ("user", False, "0", "source_disabled"),
+    ("user", True, "1", None), ("kids", True, "1", "age_limited"),
+])
+def test_a_module_source_is_gated_by_its_own_settings_key(gate, role, adult, enabled, code):
+    from mediaforge import providers, search
+
+    providers.register_provider("test-item", providers.Provider(
+        name="TestSite", episode_pattern=re.compile(r"^https://test\.invalid/[a-z0-9]+$"),
+        episode_cls=object))
+    search.register_search_source("test-item", "testsite", lambda kw: [],
+                                  adult=adult, enabled_key="testsite_on")
+    try:
+        got = gate(role, "https://test.invalid/x",
+                   testsite_on=enabled, sources_hide_in_search="1")
+    finally:
+        search.unregister_search_source("test-item")
+        providers.unregister_provider("test-item")
+    assert set(got.values()) == {code}

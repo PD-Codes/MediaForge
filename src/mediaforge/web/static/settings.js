@@ -2826,7 +2826,7 @@ function renderUsers(users) {
       : '<span class="auth-badge auth-local">'+t("Lokal","Local")+'</span>';
     tr.innerHTML =
       "<td>" + u.id + "</td>" +
-      "<td>" + esc(u.username) + "</td>" +
+      "<td>" + esc(u.username) + userPlayerInfo(u) + "</td>" +
       "<td><select onchange=\"changeRole(" + u.id + ", this.value)\" " + (isLastAdmin ? "disabled" : "") + ">" +
       "<option value=\"user\" " + (u.role === "user" ? "selected" : "") + ">" + t("Benutzer","User") + "</option>" +
       "<option value=\"admin\" " + (u.role === "admin" ? "selected" : "") + ">" + t("Administrator","Administrator") + "</option>" +
@@ -2842,6 +2842,34 @@ function renderUsers(users) {
         : '<button class="btn-del" onclick="deleteUser(' + u.id + ')">'+t("Löschen","Delete")+'</button>') + "</td>";
     userTableBody.appendChild(tr);
   });
+}
+
+// Which Jellyfin/Plex user the account picked. Its history is only readable
+// once an admin approves it; an admin's own choice needs no approval.
+function userPlayerInfo(u) {
+  const mp = u.mediaplayer;
+  if (!mp) return "";
+  const name = "<br><small>Jellyfin/Plex: " + esc(mp.name) + "</small>";
+  if (u.role === "admin") return name;
+  return name + ' <button class="btn btn-ghost btn-sm" onclick="setUserPlayer(' + u.id + ", '" +
+    (mp.approved ? "" : esc(mp.id)) + "')\">" +
+    (mp.approved ? t("Freigabe zurückziehen", "Withdraw approval") : t("Freigeben", "Approve")) + "</button>";
+}
+
+async function setUserPlayer(id, approved) {
+  try {
+    const resp = await fetch("/admin/api/users/" + id + "/mediaplayer", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ approved: approved }),
+    });
+    const data = await resp.json();
+    if (data.error) { showToast(data.error); return; }
+    showToast(approved ? t("Freigegeben", "Approved") : t("Freigabe zurückgezogen", "Approval withdrawn"));
+    loadUsers();
+  } catch (e) {
+    showToast(t("Freigabe konnte nicht geändert werden: ", "Approval could not be changed: ") + e.message);
+  }
 }
 
 async function addUser() {
@@ -4369,7 +4397,7 @@ const BACKUP_CAT_LABELS = {
   settings:       function () { return t("Einstellungen", "Settings"); },
   favourites:     function () { return t("Favoriten & Bibliothek", "Favorites & library"); },
   history:        function () { return t("Download-Verlauf", "Download history"); },
-  watch_progress: function () { return t("Wiedergabe-Fortschritt", "Watch progress"); },
+  watch_progress: function () { return t("Wiedergabe- und Lesestand, Notizen", "Watch and reading progress, notes"); },
   custom_paths:   function () { return t("Eigene Pfade", "Custom paths"); },
   language_groups: function () { return t("Sprachgruppen", "Language groups"); },
   users:          function () { return t("Benutzerkonten", "User accounts"); },

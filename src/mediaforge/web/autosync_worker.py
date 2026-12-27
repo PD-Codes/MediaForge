@@ -1,5 +1,6 @@
 """Auto-sync worker — periodic new/missing-episode detection and queueing."""
 
+import html
 import json
 import os
 import queue as _queue_module
@@ -10,7 +11,9 @@ from pathlib import Path
 
 from ..config import INVERSE_LANG_LABELS, LANG_KEY_MAP
 from ..logger import get_logger
+from ..models.common.common import _LOOSE_MIN_REVERSE, loose_title_key
 from ..providers import resolve_provider
+from ..reading_sources import reading_source_for
 from ..languages import language_present_in
 from .db import (
     add_to_queue,
@@ -37,7 +40,8 @@ from .language_groups import (
 from .queue_worker import _dl_lock
 from .episode_marker import EPISODE_MARKER_RE
 from .library_aliases import alias_index as _alias_index
-from .library_aliases import folder_holds_title as _folder_holds
+from .library_aliases import folder_for_title as _folder_for_title
+from .reading_library import find_files, locations
 from ..telemetry import client as telemetry_client
 from ..telemetry import events as telemetry_events
 from .runtime_state import (
@@ -120,6 +124,56 @@ def _root_folders(base) -> list:
             _ROOT_FOLDERS.clear()
         _ROOT_FOLDERS[key] = (mtime, now, folders)
     return folders
+
+
+# What may follow the title in the name of a series folder: nothing, a tag in
+# brackets ("(" ends the title already), or something a naming template or
+# release name appends. Any other word makes it a different title, and so does
+# a bracket with several plain words: "Fate stay night [Unlimited Blade Works]".
+_FOLDER_SUFFIX_RE = re.compile(
+    r"""[\W_]*(?:$
+    |[\[{](?:[^\]}]*\d|[^\W\d_]*[\]}]|(?:german|english|japanese|dual|multi)\b)
+    |(?:
+        19\d\d|20[0-3]\d|none                      # {year}, None when unknown
+        |(?:imdb|tvdb|tmdb)\w*|tt\d+                # {imdbid}
+        |(?:season|staffel)[\W_]*\d+|s\d{1,3}(?:e\d+)?
+        |(?:german|english|japanese)[\W_]+(?:dub|sub|dl)
+        |\d{3,4}p
+    )(?![^\W_]))""",
+    re.VERBOSE,
+)
+
+
+def _folder_is_series(folder_name, title, aliases) -> bool:
+    """Is *folder_name* the folder of exactly this series?
+
+    Stricter than library_aliases.folder_holds_title(), which accepts any
+    common prefix: good enough for a badge, but here a "Naruto Shippuden"
+    folder would count as "Naruto", hiding missing episodes and offering a
+    different show's files for replacement. A show known under another name
+    still matches through the alias index.
+    """
+    if _folder_for_title(title, aliases) == folder_name.strip().lower():
+        return True
+    key = loose_title_key(title)
+    head = html.unescape(folder_name).lower().split("(")[0]
+    seen = ""
+    # Word by word, so that "Monster" does not end inside "Monsters 2019".
+    for word in re.finditer(r"[^\W_]+", head):
+        seen += word.group()
+        if seen == key:
+            return bool(_FOLDER_SUFFIX_RE.match(head, word.end()))
+    return False
+
+
+def _folder_has_shorter_title(folder_name, title) -> bool:
+    """Could another provider have stored this series here, under a title
+    without the subtitle ("Call of the Night" for "Call of the Night:
+    Yofukashi no Uta")? titles_match()'s second rule, with its length floor.
+    It may just as well be a different show, see _scan_languages()."""
+    key = loose_title_key(folder_name)
+    return len(key) >= _LOOSE_MIN_REVERSE and loose_title_key(title).startswith(key)
+
 
 def _get_pd_pool():
     """Return the shared prefetch pool, creating it on first use.
@@ -289,7 +343,7 @@ def _normalize_episode_filter(value):
         return None
     # Collapse a no-op filter to NULL so legacy behaviour is preserved exactly.
     if (flt.get("mode") == "all" and not flt.get("seasons")
-            and not flt.get("include_movies")):
+            and not flt.get("include_movies") and "from" not in flt):
         return None
     return json.dumps(flt, ensure_ascii=False)
 
@@ -452,7 +506,8 @@ def _run_autosync_for_job(job, force_notify=False, queue_downloads: bool = True,
     import os
     from datetime import datetime
     from pathlib import Path
-    from .autosync_filter import parse_filter, episode_included, movie_included
+    from .autosync_filter import (
+        chapter_included, episode_included, movie_included, parse_filter)
 
     job_id = job["id"]
 
@@ -491,6 +546,11 @@ def _run_autosync_for_job(job, force_notify=False, queue_downloads: bool = True,
         # path_unavailable_action setting we either skip or hold.              #
         # ------------------------------------------------------------------ #
         _cp_ids = [cid for cid in (job.get("custom_path_id"), job.get("movie_custom_path_id")) if cid]
+        _source = reading_source_for(job.get("series_url"))
+        if _source:
+            # The chapters may be in any of these: with one of them offline the
+            # whole series would count as missing.
+            _cp_ids += [cid for cid, *_ in locations(_source.kind) if cid and cid not in _cp_ids]
         _cp_record = None
         _cp_available = True
         for _cp_id in _cp_ids:
@@ -570,7 +630,7 @@ def _run_autosync_for_job(job, force_notify=False, queue_downloads: bool = True,
                     last_check=__import__("datetime").datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
                     last_error=_tr(_job_notif_lang(job),
                         "Custom Path nicht erreichbar — Sync übersprungen",
-                        "Custom path unreachable — sync skipped"),
+                        "Custom path unreachable — sync skipped") + f": {_cp_record['path']}",
                 )
                 return report
         elif job.get("on_hold") and not dry_run:
@@ -680,6 +740,7 @@ def _run_autosync_for_job(job, force_notify=False, queue_downloads: bool = True,
                 logger.warning("[AutoSync] Unsupported-provider notification failed: %s", notif_exc)
             return report
         series = prov.series_cls(url=job["series_url"])
+        reading = _source.kind if _source else ""       # "manga", "book" or ""
 
         if not job.get("cover_url") and not dry_run:
             _poster = getattr(series, "poster_url", None)
@@ -759,7 +820,11 @@ def _run_autosync_for_job(job, force_notify=False, queue_downloads: bool = True,
         # where the same episode is S02E062 now and S02E001 in a library from
         # before the switch -- see AniworldEpisode.file_number_candidates.
         online_episodes = []
+        if reading and job["language"] not in [season.label for season in series.seasons]:
+            raise RuntimeError(f"{prov.name} has no chapters in {job['language']}")
         for season in series.seasons:
+            if reading and season.label != job["language"]:
+                continue    # a section per language, only one is followed
             season_obj = prov.season_cls(url=season.url, series=series)
             if getattr(season_obj, "are_movies", False):
                 # Movies / specials collection (aniworld "/filme"). Controlled
@@ -783,6 +848,8 @@ def _run_autosync_for_job(job, force_notify=False, queue_downloads: bool = True,
                 _sn = ep.season.season_number
                 _en = ep.episode_number
                 if not episode_included(_flt, _sn, _en):
+                    continue
+                if reading and not chapter_included(_flt, _en):
                     continue
                 # The episode filter is written against the numbers the site
                 # shows ("Folge 1"), but from here on every comparison is
@@ -889,12 +956,15 @@ def _run_autosync_for_job(job, force_notify=False, queue_downloads: bool = True,
         # inside that loop would be a query per folder per root.
         _alias_cache = _alias_index()
 
-        # mtime-based scan cache: {base_path_str -> (mtime, {(s, e): [paths]})}
+        # mtime-based scan cache: {base_path_str -> (mtime, [{(s, e): [paths]}])}
         # Avoids re-scanning the same folder multiple times within one sync run.
         _scan_cache: dict = {}
 
-        def _scan_base(base: Path) -> dict:
+        def _scan_base(base: Path) -> list:
             """Map (season, episode) -> file paths found under base (mtime-cached).
+
+            The first map holds the series' own folders, every further one a
+            folder with a shorter title.
 
             The paths are what a language upgrade needs: to replace an episode
             with a better-language copy, the old file has to be nameable, not
@@ -908,7 +978,7 @@ def _run_autosync_for_job(job, force_notify=False, queue_downloads: bool = True,
             cached = _scan_cache.get(key)
             if cached and cached[0] == mtime:
                 return cached[1]
-            eps: dict = {}
+            maps: list = [{}]
             if base.is_dir() and title_clean:
                 # os.scandir instead of Path.iterdir() + is_dir(): this loop
                 # visits every folder of every scan root, once per job, and
@@ -919,15 +989,12 @@ def _run_autosync_for_job(job, force_notify=False, queue_downloads: bool = True,
                 # it costs nothing at all.
                 _folders = []
                 for _name, _path in _root_folders(base):
-                    # Same rule the download dialog uses: a plain startswith()
-                    # here meant a job created from one provider could not see
-                    # episodes a different provider had already written, and
-                    # re-downloaded the lot. folder_holds_title() adds the alias
-                    # index, which covers a provider that calls the show by a
-                    # different name entirely.
-                    if _folder_holds(_name, title_clean, _alias_cache):
-                        _folders.append(Path(_path))
-                for folder in _folders:
+                    if _folder_is_series(_name, title_clean, _alias_cache):
+                        _folders.append((Path(_path), maps[0]))
+                    elif _folder_has_shorter_title(_name, title_clean):
+                        maps.append({})
+                        _folders.append((Path(_path), maps[-1]))
+                for folder, eps in _folders:
                     for f in folder.rglob("*"):
                         if f.is_file():
                             m = ep_re.search(f.name)
@@ -935,8 +1002,8 @@ def _run_autosync_for_job(job, force_notify=False, queue_downloads: bool = True,
                                 eps.setdefault(
                                     (int(m.group(1)), int(m.group(2))), []
                                 ).append(f)
-            _scan_cache[key] = (mtime, eps)
-            return eps
+            _scan_cache[key] = (mtime, maps)
+            return maps
 
         def _present_paths(present, candidates) -> list:
             """Files on disk for one episode, under any name it may carry.
@@ -957,8 +1024,18 @@ def _run_autosync_for_job(job, force_notify=False, queue_downloads: bool = True,
             found: dict = {}
             for lang in languages:
                 folder = lang_folder_map.get(lang, lang.lower().replace(" ", "-"))
+                own: dict = {}
+                shorter = []
                 for root in scan_roots:
-                    for pair, paths in _scan_base((root / folder) if lang_sep else root).items():
+                    first, *others = _scan_base((root / folder) if lang_sep else root)
+                    shorter += others
+                    for pair, paths in first.items():
+                        own.setdefault(pair, []).extend(paths)
+                # A folder with a shorter title is the start of this library as
+                # long as it only holds what the own folders lack. The same
+                # episode in both means that it is a different show.
+                for eps in (own, *(m for m in shorter if not m.keys() & own.keys())):
+                    for pair, paths in eps.items():
                         found.setdefault(pair, []).extend(paths)
             return found
 
@@ -967,7 +1044,8 @@ def _run_autosync_for_job(job, force_notify=False, queue_downloads: bool = True,
         # episodes need provider_data at all.
         present_by_lang = {lang: _scan_languages([lang]) for lang in lang_chain}
         downloaded_by_lang = {
-            lang: set(_scan_languages([lang])) for lang in target_languages
+            lang: set(find_files(series, job.get("custom_path_id")) if reading else _scan_languages([lang]))
+            for lang in target_languages
         }
 
         # The (audio, subtitles) pair each target language stands for, used to
@@ -1372,16 +1450,20 @@ def _run_autosync_for_job(job, force_notify=False, queue_downloads: bool = True,
 
         # Notify when episodes were actually queued for download
         if total_new_queued > 0 and queue_downloads:
-            from .notifications import notify_all
+            from .notifications import media_count_text, notify_all
             _lang = _job_notif_lang(job)
             # Name the series in the body too, same as the queue worker's
             # download notifications -- a channel that shows only the body
             # (or a phone that truncates the heading) otherwise says
             # "3 new episodes" without ever saying of what.
             _name = job.get("title") or _tr(_lang, "Unbekannt", "Unknown")
+            _what = media_count_text(_lang, total_new_queued, False, reading)
             notify_all(
                 title=job["title"],
-                body=_tr(_lang,
+                body=_tr(_lang, f"⬇️ {_name}, neu: {_what}, Download läuft",
+                         f"⬇️ {_name}, new: {_what}, downloading")
+                if reading else
+                _tr(_lang,
                     f"⬇️ {_name}, {total_new_queued} neue Folge wird heruntergeladen"
                     if total_new_queued == 1 else
                     f"⬇️ {_name}, {total_new_queued} neue Folgen werden heruntergeladen",
@@ -1391,6 +1473,7 @@ def _run_autosync_for_job(job, force_notify=False, queue_downloads: bool = True,
                 event="on_autosync",
                 username=job.get("added_by"),
                 episode_count=total_new_queued,
+                reading=reading,
             )
     except Exception as e:
         from datetime import datetime
@@ -1473,7 +1556,9 @@ def _run_autosync_for_job(job, force_notify=False, queue_downloads: bool = True,
         _telemetry_meta = {
             "error_type": type(e).__name__,
             "failure": _failure,
-            "provider": job.get("provider") or "aniworld",
+            # A module's name is no business of ours, see build_download_event().
+            "provider": ("module" if reading_source_for(job.get("series_url"))
+                         else job.get("provider") or "aniworld"),
         }
         if _status_match:
             _telemetry_meta["http_status"] = int(_status_match.group(1))
@@ -1561,7 +1646,9 @@ def _run_autosync_for_job(job, force_notify=False, queue_downloads: bool = True,
                 metadata=_telemetry_meta,
             ))
         else:
-            logger.error("Auto-sync failed for '%s': %s", job.get("title", "?"), e, exc_info=True)
+            # A module's site failing is no defect of this app.
+            (logger.warning if reading_source_for(job.get("series_url")) else logger.error)(
+                "Auto-sync failed for '%s': %s", job.get("title", "?"), e, exc_info=True)
 
             current_retry = job.get("retry_count", 0)
             max_retries = get_setting_int("sync_error_retries", 0, "MEDIAFORGE_SYNC_ERROR_RETRIES")

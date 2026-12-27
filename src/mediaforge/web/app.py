@@ -55,6 +55,7 @@ from .db import (
     init_watch_progress_db,
     init_reading_progress_db,
     init_reading_bookmarks_db,
+    init_reading_highlights_db,
     init_uptime_db,
     init_devinfos_db,
     get_devinfo_posts,
@@ -968,6 +969,7 @@ def create_app(auth_enabled=True, sso_enabled=False, force_sso=False):
     init_watch_progress_db()
     init_reading_progress_db()
     init_reading_bookmarks_db()
+    init_reading_highlights_db()
     init_uptime_db()
     # Look up the domains of the sources that rotate them (MegaKino) before the
     # UpTime monitor's first round, so it probes the live domain instead of the
@@ -1110,10 +1112,10 @@ def create_app(auth_enabled=True, sso_enabled=False, force_sso=False):
     _captcha_mod._on_captcha_start = set_captcha_url
     _captcha_mod._on_captcha_end = clear_captcha_url
 
-    # In debug mode, Flask's reloader runs this in both the parent and child
-    # process. Only start workers in the child (actual server) process
-    # to avoid duplicate ffmpeg downloads.
-    _debug = os.getenv("MEDIAFORGE_DEBUG_MODE", "0") == "1"
+    # On the development server (see start_web_ui), Flask's reloader runs this in
+    # both the parent and child process. Only start workers in the child (actual
+    # server) process to avoid duplicate ffmpeg downloads.
+    _dev_server = os.getenv("MEDIAFORGE_DEV_SERVER", "0") == "1"
     # MEDIAFORGE_WORKER_MODE=external hands these to a separate process
     # (web/worker_host.py). Default is unchanged: they run here, as threads.
     # The two processes coordinate purely through the database -- the claim
@@ -1126,7 +1128,7 @@ def create_app(auth_enabled=True, sso_enabled=False, force_sso=False):
                     "upscale, Auto-Sync and TMDB-keyword workers are expected in a "
                     "separate worker host process (python -m mediaforge.web.worker_host)")
 
-    if _run_workers and (not _debug or os.environ.get("WERKZEUG_RUN_MAIN") == "true"):
+    if _run_workers and (not _dev_server or os.environ.get("WERKZEUG_RUN_MAIN") == "true"):
         _ensure_queue_worker()
         _ensure_autosync_worker()
         _ensure_upscale_worker()
@@ -1145,7 +1147,7 @@ def create_app(auth_enabled=True, sso_enabled=False, force_sso=False):
     # Auto-download mpv.exe on Windows if missing. Outside the worker block:
     # mpv belongs to the local player, which is a web-process feature, so
     # moving the workers out must not stop it from being fetched.
-    if not _debug or os.environ.get("WERKZEUG_RUN_MAIN") == "true":
+    if not _dev_server or os.environ.get("WERKZEUG_RUN_MAIN") == "true":
         try:
             from ..autodeps import ensure_mpv_windows_async
             ensure_mpv_windows_async()
@@ -1283,32 +1285,42 @@ def create_app(auth_enabled=True, sso_enabled=False, force_sso=False):
     @app.route("/")
     def index():
         sto_lang_labels = {"1": "German Dub", "2": "English Dub", "3": "English Dub (German Sub)"}
-        # Which Dev Info post types get a banner at the top of the home page:
-        #   warning   -- dismissible banner
+        # Which Dev Info post types get a banner at the top of the home page,
+        # each until this account has read it (closing the banner counts):
+        #   warning   -- dismissible banner, for 30 days: "source X is down"
+        #                is not news two months later
         #   important -- the same banner, plus a modal (devinfo_important.js)
         #   release   -- the same banner, showing the announced version and a
         #                shortcut into Settings -> Updates; the changelog itself
-        #                stays on the Dev Infos page. Skipped entirely once the
-        #                announced version is installed (or on a dev/source
-        #                build): a banner offering an update somebody already
-        #                has is noise they cannot get rid of, because it
-        #                returns on every visit. The post itself stays on the
-        #                Dev Infos page -- this only suppresses the banner.
+        #                stays on the Dev Infos page. Only for admins, who can
+        #                install it, and only the newest version not installed
+        #                yet -- three missed releases are one update.
+        # The post itself always stays on the Dev Infos page.
         # Rendered in one pass over the cached feed rather than three, since
         # get_devinfo_posts() hits the DB.
         #
         # _format_devinfo_timestamp is imported inside the view (not at module
         # level) because routes/devinfos.py is registered from this module
         # further down -- a top-level import would be a cycle.
-        from .routes.devinfos import _format_devinfo_timestamp
+        from .request_context import get_current_user_info
+        from .routes.devinfos import _format_devinfo_timestamp, _uid
 
         _devinfo_banners = []
         _devinfo_importants = []
-        for _p in get_devinfo_posts():
+        _, _is_admin = get_current_user_info()
+        _newest_release_seen = False
+        for _p in get_devinfo_posts(_uid()):
             _type = (_p.get("type") or "").strip().lower()
             if _type not in ("warning", "important", "release"):
                 continue
-            if _type == "release" and is_release_already_installed(_p.get("release_tag")):
+            if _type == "release":
+                # Before the read check: once the newest one is dismissed, an
+                # older release must not take its place.
+                if (_newest_release_seen or not _is_admin
+                        or is_release_already_installed(_p.get("release_tag"))):
+                    continue
+                _newest_release_seen = True
+            if _p["is_read"] or (_type == "warning" and _p["is_old"]):
                 continue
             _entry = {
                 **_p,
@@ -1317,12 +1329,7 @@ def create_app(auth_enabled=True, sso_enabled=False, force_sso=False):
                 "formatted_time": _format_devinfo_timestamp(_p.get("remote_created_at")),
             }
             _devinfo_banners.append(_entry)
-            # Only *unread* important posts interrupt with a modal. Marking the
-            # post as read (which confirming the modal does) is the one and only
-            # way to stop it -- deliberately not a localStorage dismissal like
-            # the banner has, because "important" exists precisely for the
-            # things a user must not be able to click away by accident.
-            if _type == "important" and not _p.get("is_read"):
+            if _type == "important":
                 _devinfo_importants.append(_entry)
         # Which home page layout this request gets. Read per request so the
         # switch takes effect on the next load instead of at startup.
@@ -1474,6 +1481,7 @@ def create_app(auth_enabled=True, sso_enabled=False, force_sso=False):
     from .routes.stream import register_stream_routes
     from .routes.progress import register_progress_routes
     from .routes.reading import register_reading_routes
+    from .routes.reading_source import register_reading_source_routes
     from .routes.direct_link import register_direct_link_routes
     from .routes.backup import register_backup_routes
     from .routes.themes import register_themes_routes
@@ -1531,6 +1539,7 @@ def create_app(auth_enabled=True, sso_enabled=False, force_sso=False):
     register_stream_routes(app)
     register_progress_routes(app)
     register_reading_routes(app)
+    register_reading_source_routes(app)
     register_backup_routes(app)
     register_themes_routes(app)
     register_ops_routes(app)
@@ -2274,11 +2283,13 @@ def start_web_ui(
     url = f"http://{display_host}:{port}"
     print(f"Starting MediaForge Web UI on {url}")
 
-    debug = os.getenv("MEDIAFORGE_DEBUG_MODE", "0") == "1"
+    # Flask's development server with the reloader, for working on MediaForge
+    # itself. Deliberately not tied to the debug logging switch: it shows source
+    # code and a debugger to everyone who can reach the port.
+    dev_server = os.getenv("MEDIAFORGE_DEV_SERVER", "0") == "1"
 
-    # In debug mode, Flask's reloader spawns a child process that re-executes
-    # this function. Only open the browser in the parent (reloader) process
-    # to avoid opening it twice.
+    # The reloader spawns a child process that re-executes this function. Only
+    # open the browser in the parent (reloader) process to avoid opening it twice.
     is_reloader_child = os.environ.get("WERKZEUG_RUN_MAIN") == "true"
     
     is_docker = os.path.exists("/.dockerenv") or os.environ.get("MEDIAFORGE_DOCKER") == "1"
@@ -2297,7 +2308,7 @@ def start_web_ui(
     if open_browser and not is_reloader_child:
         threading.Timer(0.5, webbrowser.open, args=(url,)).start()
 
-    if debug:
+    if dev_server:
         app.run(host=host, port=port, debug=True)
     else:
         import logging
@@ -2449,7 +2460,7 @@ def start_web_ui(
             except (KeyboardInterrupt, SystemExit):
                 _graceful_shutdown()
 
-        if tray_mode and not debug:
+        if tray_mode and not dev_server:
             try:
                 try:
                     import pystray

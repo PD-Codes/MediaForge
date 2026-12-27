@@ -8,7 +8,9 @@ import time
 from pathlib import Path
 
 from ..logger import get_logger
+from ..models.common.dupecheck import _sibling_language_dirs
 from ..providers import resolve_provider
+from ..reading_sources import chapter_number, is_chapter_url, reading_source_for
 from .db import (
     claim_next_queued,
     get_custom_path_by_id,
@@ -29,6 +31,7 @@ from .language_groups import (
     resolve_chain,
 )
 from .mediascan import _schedule_mediascan_delayed, _trigger_mediaplayer_refresh
+from .reading_library import target_location
 from ..telemetry import client as telemetry_client
 from ..telemetry import events as telemetry_events
 from .runtime_state import (
@@ -130,7 +133,7 @@ def _episode_output_path(episode):
     return None
 
 
-def _delete_replaced_files(old_paths, new_path, ep_url):
+def _delete_replaced_files(old_paths, new_path, ep_url, other_numbers=()):
     """Delete the previous, worse-language copies of an episode.
 
     Only ever called with paths auto-sync recorded on the queue item when it
@@ -138,6 +141,13 @@ def _delete_replaced_files(old_paths, new_path, ep_url):
     file exists — losing the old copy to a download that then failed is the one
     outcome this must never produce. `new_path` is excluded by resolved path so
     a mis-planned upgrade cannot delete what was just written.
+
+    A recorded path is a plan, not proof: queue items may name files of another
+    show whose title starts the same. So a file only goes when it sits in the
+    new file's own folder, or that same folder under another language, and
+    carries the same season/episode. Everything else is kept.
+    `other_numbers`: the (season, episode) pairs a file of this episode may
+    carry besides (AniWorld's absolute numbering).
     """
     if not old_paths:
         return
@@ -155,10 +165,19 @@ def _delete_replaced_files(old_paths, new_path, ep_url):
             ep_url, new_resolved,
         )
         return
+    own_folders = [new_resolved.parent, *_sibling_language_dirs(new_resolved.parent)]
+    new_marker = season_episode_from_name(new_resolved.name)
     for raw in old_paths:
         try:
             old = Path(raw).resolve()
             if old == new_resolved or not old.is_file():
+                continue
+            if (old.parent not in own_folders or new_marker == (None, None)
+                    or season_episode_from_name(old.name) not in (new_marker, *other_numbers)):
+                logger.warning(
+                    "[LangGroup] Keeping %s: not recognized as an old copy of %s",
+                    old, new_resolved,
+                )
                 continue
             old.unlink()
             logger.info("[LangGroup] Replaced by better language, deleted: %s", old)
@@ -176,16 +195,17 @@ def _delete_replaced_files(old_paths, new_path, ep_url):
 _SINGLE_SOURCE_PROVIDERS = ("Direct", "hanime")
 
 
-def _build_attempt_plan(primary_provider, max_retries):
+def _build_attempt_plan(primary_provider, max_retries, single_source=False):
     """Ordered [(provider, attempt_no, attempts_for_this_provider), ...].
 
     The provider the user picked gets the full *max_retries* budget; every
     other working provider (in the order configured in the settings) then gets
     one shot each, so a dead hoster costs one extra try rather than failing the
     whole episode. Sources with only one stream of their own (direct links,
-    hanime) have no hoster concept and just keep the plain retry loop.
+    hanime, manga and books) have no hoster concept and just keep the plain
+    retry loop.
     """
-    if primary_provider in _SINGLE_SOURCE_PROVIDERS:
+    if single_source or primary_provider in _SINGLE_SOURCE_PROVIDERS:
         return [(primary_provider, i, max_retries) for i in range(1, max_retries + 1)]
 
     chain = get_provider_fallback_chain(primary_provider)
@@ -483,12 +503,14 @@ def _is_filmpalast_url(url: str) -> bool:
 
 
 def _is_megakino_url(url: str) -> bool:
-    """True for a MegaKino /watch/ URL (movie or series, disambiguated via `_megakino_watch`)."""
-    return "megakino" in (url or "") and "/watch/" in (url or "")
+    """True for a MegaKino page or episode URL (movie or series, disambiguated
+    via `_megakino_watch`)."""
+    from ..config import MEGAKINO_EPISODE_PATTERN, MEGAKINO_MOVIE_PATTERN
+    return any(p.match(url or "") for p in (MEGAKINO_MOVIE_PATTERN, MEGAKINO_EPISODE_PATTERN))
 
 
 def _megakino_watch(url: str):
-    """Fetch the /data/watch payload for a MegaKino /watch URL (movie or series).
+    """Fetch the page payload for a MegaKino URL (movie or series).
 
     Used by: routes/search.py and routes/browse.py, to fetch metadata needed
     before deciding whether a MegaKino URL is a movie or a series
@@ -536,24 +558,22 @@ def _is_movie_url(url: str) -> bool:
     by a third-party module is recognized the same way FilmPalast and Filmo
     are -- without a new hostname check per site.
 
-    MegaKino is a *mixed* provider (movies AND series through the same
-    /watch/ URL shape), so it never matches the structural check above and
-    needs its own per-URL disambiguation -- the same one routes/search.py
-    already uses to label the Download Modal ("is_movie"). Without this,
-    every MegaKino movie was worded as "Episode(n)" in notifications while
-    the modal correctly called it "Film".
+    MegaKino is a *mixed* provider: movies AND series share one URL shape,
+    and the registry files both under its movie provider. So it is asked
+    first and per URL, the same way routes/search.py does for the Download
+    Modal ("is_movie"). When the page cannot be read, the season marker in
+    the slug decides.
 
     Used by `_queue_worker` for the movie-vs-episode notification wording.
     """
-    from ..providers import movie_only_provider_for
-    if movie_only_provider_for(url or "") is not None:
-        return True
     if _is_megakino_url(url):
         try:
             return not _megakino_is_series(_megakino_watch(url))
         except Exception:
-            return False
-    return False
+            from ..models.megakino_to.scraper import is_series_item
+            return not is_series_item({"url": url})
+    from ..providers import movie_only_provider_for
+    return movie_only_provider_for(url or "") is not None
 
 
 def _job_is_movie(item) -> bool:
@@ -602,6 +622,15 @@ def _episode_range_for(ep_urls) -> str:
     except Exception:
         logger.debug("[Notif] episode range detection failed", exc_info=True)
         return ""
+
+
+def _chapter_range_for(urls) -> str:
+    """"12" or "12–15" for the chapters behind *urls*, "" when they have no
+    numbers. The queue holds them in reading order."""
+    numbers = [n for n in map(chapter_number, urls or ()) if n]
+    if not numbers:
+        return ""
+    return numbers[0] if len(numbers) == 1 else f"{numbers[0]}–{numbers[-1]}"
 
 
 def _filmo_enabled() -> bool:
@@ -889,6 +918,13 @@ def _queue_worker():
 
             # Determine base path: custom path or default
             custom_path_id = item.get("custom_path_id")
+            # A manga or a book: a file of its own kind, without language
+            # folders, hosters, encoding or TMDB data.
+            _reading = reading_source_for(item.get("series_url"))
+            if not _reading and episodes and is_chapter_url(episodes[0]):
+                raise RuntimeError("Das Modul für diese Quelle ist ausgeschaltet oder nicht mehr installiert.")
+            if _reading and not custom_path_id:
+                custom_path_id = target_location(_reading.kind, item.get("title"))
             if custom_path_id:
                 cp = get_custom_path_by_id(custom_path_id)
                 if not cp:
@@ -937,6 +973,8 @@ def _queue_worker():
 
             def _path_for_language(language):
                 """Target folder for one episode's resolved language."""
+                if _reading:
+                    return str(base)
                 if lang_sep:
                     from .lang_folders import lang_folder_for
 
@@ -1041,7 +1079,8 @@ def _queue_worker():
                 # once, in the order configured in the settings. See
                 # runtime_state.get_provider_fallback_chain(). Direct-link jobs
                 # have no hoster concept and keep the plain retry loop.
-                _attempt_plan = _build_attempt_plan(item.get("provider"), MAX_EP_RETRIES)
+                _attempt_plan = _build_attempt_plan(
+                    item.get("provider"), MAX_EP_RETRIES, single_source=bool(_reading))
                 _current_provider = None
                 _dead_providers = set()
                 # {hoster: last error string} across the whole fallback chain,
@@ -1297,6 +1336,8 @@ def _queue_worker():
                         # applied here rather than inside the trigger functions
                         # so the chain logic above stays the single place that
                         # knows encode-then-upscale ordering.
+                        if _reading:
+                            break  # nothing to encode or upscale
                         _wants_upscale = bool(item.get("upscale", 0))
                         if "upscale_after" in _rules:
                             _wants_upscale = bool(_rules["upscale_after"])
@@ -1428,7 +1469,8 @@ def _queue_worker():
                             _breakdown = "; ".join(
                                 f"{p}: {msg}" for p, msg in _provider_errors.items()
                             )
-                            logger.error(
+                            # A module's site: nothing this app could fix.
+                            (logger.warning if _reading else logger.error)(
                                 f"Episode {ep_url} failed with every provider "
                                 f"({', '.join(dict.fromkeys(p for p, _a, _b in _attempt_plan))}) "
                                 f"— per-provider errors: {_breakdown}"
@@ -1458,19 +1500,22 @@ def _queue_worker():
                     update_queue_errors(item["id"], json.dumps(errors))
                     print_episode_summary(item["title"], ep_url, success=False)
                     _record_download_history(item, ep_url, _ep_start_time, None, 0, "failed", error=last_error, language=_ep_language)
-                    telemetry_client.submit_all(telemetry_events.build_download_event(
-                        provider=item.get("provider"), media_type=_tel_media_type, title=item.get("title"),
-                        season=_tel_season, episode=_tel_episode, status="failed",
-                        error_message=str(last_error), provider_errors=_provider_errors,
-                        source=_source_id_for_url(ep_url),
-                    ))
-                    # Which SITE this came from, as its own stage-2 counter.
-                    # Separate from the download event on purpose: the source
-                    # dimension has its own consent toggle and a user may well
-                    # allow "which sites do you use" while refusing "which
-                    # titles did you download".
-                    telemetry_client.submit(
-                        telemetry_events.build_source_usage_event(_source_id_for_url(ep_url)))
+                    # Manga and books only come from modules: nothing a report
+                    # to this project could help with.
+                    if not _reading:
+                        telemetry_client.submit_all(telemetry_events.build_download_event(
+                            provider=item.get("provider"), media_type=_tel_media_type, title=item.get("title"),
+                            season=_tel_season, episode=_tel_episode, status="failed",
+                            error_message=str(last_error), provider_errors=_provider_errors,
+                            source=_source_id_for_url(ep_url),
+                        ))
+                        # Which SITE this came from, as its own stage-2 counter.
+                        # Separate from the download event on purpose: the source
+                        # dimension has its own consent toggle and a user may well
+                        # allow "which sites do you use" while refusing "which
+                        # titles did you download".
+                        telemetry_client.submit(
+                            telemetry_events.build_source_usage_event(_source_id_for_url(ep_url)))
                 elif _episode_cancelled:
                     print_episode_summary(item["title"], ep_url, success="Abgebrochen")
                     _record_download_history(item, ep_url, _ep_start_time, None, 0, "cancelled", language=_ep_language)
@@ -1482,7 +1527,10 @@ def _queue_worker():
 
                         # Language upgrade: the better-language file is on disk
                         # now, so the copies it supersedes can go.
-                        _delete_replaced_files(_replace_paths.get(ep_url), _ep_path, ep_url)
+                        if _replace_paths.get(ep_url):
+                            _delete_replaced_files(
+                                _replace_paths[ep_url], _ep_path, ep_url,
+                                getattr(episode, "file_number_candidates", ()))
 
                         # ------ START JELLYFIN NFO HOOK ------
                         try:
@@ -1491,7 +1539,7 @@ def _queue_worker():
 
                             cineinfo_api_key = get_setting("cineinfo_tmdb_api_key", "")
                             cineinfo_country = get_setting("cineinfo_country", "DE")
-                            if cineinfo_api_key and _ep_path:
+                            if cineinfo_api_key and _ep_path and not _reading:
                                 # require_confident: the NFO is written next to the
                                 # file and Jellyfin treats it as the truth about that
                                 # file. TMDB's /search/multi answers nearly every
@@ -1529,13 +1577,14 @@ def _queue_worker():
                             logger.error(f"[JellyfinNFO] NFO Generation failed: {nfo_exc}", exc_info=True)
                         # ------ END JELLYFIN NFO HOOK ------
 
-                        telemetry_client.submit_all(telemetry_events.build_download_event(
-                            provider=item.get("provider"), media_type=_tel_media_type, title=item.get("title"),
-                            season=_tel_season, episode=_tel_episode, status="completed",
-                            source=_source_id_for_url(ep_url),
-                        ))
-                        telemetry_client.submit(
-                            telemetry_events.build_source_usage_event(_source_id_for_url(ep_url)))
+                        if not _reading:
+                            telemetry_client.submit_all(telemetry_events.build_download_event(
+                                provider=item.get("provider"), media_type=_tel_media_type, title=item.get("title"),
+                                season=_tel_season, episode=_tel_episode, status="completed",
+                                source=_source_id_for_url(ep_url),
+                            ))
+                            telemetry_client.submit(
+                                telemetry_events.build_source_usage_event(_source_id_for_url(ep_url)))
                     else:
                         print_episode_summary(item["title"], ep_url, success="Bereits vorhanden")
                         _record_download_history(item, ep_url, _ep_start_time, _ep_path, 0, "skipped", error="Bereits vorhanden", language=_ep_language)
@@ -1612,14 +1661,17 @@ def _queue_worker():
                 # the user most needs to know which episode broke.
                 _failed_urls = {e.get("url") for e in errors if isinstance(e, dict)}
                 _done_urls = [u for u in episodes if u not in _failed_urls]
-                _range = _episode_range_for(
-                    _done_urls if (status != "failed" and _done_urls) else episodes)
+                _named_urls = _done_urls if (status != "failed" and _done_urls) else episodes
+                _kind = _reading.kind if _reading else ""
+                _range = (_chapter_range_for(_named_urls) if _reading
+                          else _episode_range_for(_named_urls))
                 _event = {"completed": "on_completed",
                           "partial": "on_partial"}.get(status, "on_errors")
                 _body = download_body_text(
                     _lang, item.get("title"), status,
                     count=len(episodes), successful=successful,
                     errors=len(errors), is_movie=_is_movie, episode_range=_range,
+                    reading=_kind,
                 )
                 notify_all(
                     title=item.get("title") or tr(_lang, "Unbekannt", "Unknown"),
@@ -1631,6 +1683,7 @@ def _queue_worker():
                     errors=errors,
                     is_movie=_is_movie,
                     episode_range=_range,
+                    reading=_kind,
                 )
                 # Trigger Jellyfin/Plex library refresh on completed or partial downloads
                 if status in ("completed", "partial"):
@@ -1655,6 +1708,7 @@ def _queue_worker():
                     episode_count=len(episodes),
                     errors=[],
                     is_movie=_is_movie,
+                    reading=_reading.kind if _reading else "",
                 )
 
         except Exception as e:

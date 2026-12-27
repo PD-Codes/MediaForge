@@ -256,11 +256,12 @@ def register_catalogue_routes(app):
         POST /api/catalogue/bulk. Called from static/catalogue.js."""
         data = request.get_json(silent=True) or {}
 
-        # Same rule as /api/download: a kids ACCOUNT may not download at all,
-        # and a bulk action is not a way around that.
-        from ..age_gate import is_kids_account
-        if is_kids_account():
-            return jsonify({"error": "not permitted", "code": "age_limited"}), 403
+        # Same rule as /api/download, a bulk action is not a way around it.
+        # The selected URLs are checked below, once they are known.
+        from ..age_gate import refuse_download
+        refused = refuse_download()
+        if refused:
+            return refused
 
         mode = str(data.get("mode") or "queue").strip().lower()
         if mode not in ("queue", "autosync"):
@@ -322,6 +323,9 @@ def register_catalogue_routes(app):
                 unknown += 1
         if not wanted:
             return jsonify({"error": "no known urls in selection"}), 400
+        refused = refuse_download(*wanted)
+        if refused:
+            return refused
         if catalogue_worker.active_job_count() >= MAX_ACTIVE_JOBS:
             return jsonify({"error": "another bulk job is still running",
                             "code": "busy"}), 409

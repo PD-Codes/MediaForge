@@ -457,7 +457,8 @@ def test_every_reader_preference_the_client_sends_is_accepted():
     single unregistered reader setting silently threw away all the others."""
     from mediaforge.web.db import USER_UI_PREF_KEYS
     for key in ("reader_font", "reader_theme", "reader_flow",
-                "reader_face", "reader_lead", "reader_width"):
+                "reader_face", "reader_lead", "reader_width",
+                "reader_pages", "reader_pdf_dark"):
         assert key in USER_UI_PREF_KEYS, key
 
 

@@ -88,9 +88,39 @@
     return set;
   }
 
+  // ---- the same for a manga or a book series: no seasons, only a start ----
+  function renderReadingPicker(container, opts) {
+    const manga = opts.reading === "manga";
+    const from = (opts.existingFilter || {}).from;
+    const input = el("input", {
+      type: "number", min: "0", step: "any", class: "asf-select", id: "asfFrom",
+      placeholder: tr("alle", "all"), value: from == null ? null : from,
+    });
+    container.innerHTML = "";
+    container.appendChild(el("div", { class: "asf-row" }, [
+      el("label", { for: "asfFrom", text: manga ? tr("Ab Kapitel", "From chapter") : tr("Ab Band", "From volume") }),
+      input,
+    ]));
+    container.appendChild(el("div", {
+      class: "asf-hint",
+      text: manga
+        ? tr("Geladen wird, was ab hier noch fehlt, und jedes neue Kapitel, sobald es erscheint.",
+             "Downloads what is still missing from here on, and every new chapter as it appears.")
+        : tr("Geladen wird, was ab hier noch fehlt, und jeder neue Band, sobald er erscheint.",
+             "Downloads what is still missing from here on, and every new volume as it appears."),
+    }));
+    return {
+      validate: () => input.validity.valid,
+      getFilter: () => input.value === "" ? null
+        : { mode: "all", seasons: {}, include_movies: false, from: Number(input.value) },
+      getMoviePathId: () => null,
+    };
+  }
+
   // ---- build the picker into a container; returns a controller ----
   function renderPicker(container, opts) {
     opts = opts || {};
+    if (opts.reading) return renderReadingPicker(container, opts);
     const customPaths = opts.customPaths || [];
     const showMoviePath = opts.showMoviePath !== false;
     let mode = (opts.existingFilter && opts.existingFilter.mode) || "all";
@@ -437,7 +467,9 @@
     // Groups need language separation (the backend refuses them otherwise); an
     // existing job that already uses one still gets its option so the dialog
     // shows the truth.
-    const groups = (opts.langSepEnabled
+    // A manga or a book: one language, no hoster, no audio tracks, no seasons.
+    const reading = opts.reading;
+    const groups = !reading && (opts.langSepEnabled
       || String((existing && existing.language) || "").indexOf("group:") === 0)
       ? (opts.languageGroups || [])
       : [];
@@ -448,8 +480,9 @@
     };
     const langs = (opts.languages && opts.languages.length ? opts.languages : DEFAULT_LANGS)
       .filter((l) => !isGroup(l));
-    if (opts.langSepEnabled && langs.indexOf("All Languages") === -1) langs.unshift("All Languages");
-    const providers = opts.providers && opts.providers.length ? opts.providers : DEFAULT_PROVIDERS;
+    if (opts.langSepEnabled && !reading && langs.indexOf("All Languages") === -1) langs.unshift("All Languages");
+    const providers = reading ? [opts.currentProvider]
+      : opts.providers && opts.providers.length ? opts.providers : DEFAULT_PROVIDERS;
     const customPaths = opts.customPaths || [];
 
     const langSelect = el("select", { class: "asf-select" },
@@ -508,7 +541,7 @@
     function rebuildExtras() {
       const primary = langSelect.value;
       const box = extraRoot.querySelector(".mf-multiselect-dropdown");
-      const usable = !isGroup(primary) && primary !== "All Languages";
+      const usable = !reading && !isGroup(primary) && primary !== "All Languages";
       // The primary is never its own extra, so it drops out of the list and
       // out of the selection when it changes.
       const options = usable
@@ -597,7 +630,7 @@
       el("div", { class: "asf-sub", text: opts.title || opts.seriesUrl || "" }),
       el("div", { class: "asf-row" }, [el("label", { text: tr("Sprache", "Language") }), langSelect]),
       extraRow,
-      el("div", { class: "asf-row" }, [el("label", { text: tr("Provider", "Provider") }), provSelect]),
+      reading ? null : el("div", { class: "asf-row" }, [el("label", { text: tr("Provider", "Provider") }), provSelect]),
       el("div", { class: "asf-row" }, [el("label", { text: tr("Pfad", "Path") }), pathSelect]),
       pickerHost,
       el("div", { class: "asf-actions" }, actions),
@@ -620,13 +653,14 @@
       seriesUrl: opts.seriesUrl,
       existingFilter,
       customPaths,
+      reading,
     });
 
     rebuildExtras();
 
     saveBtn.addEventListener("click", async () => {
       if (!picker.validate()) {
-        toast(tr("Ungültiger Episodenbereich (z. B. „1-12“).", "Invalid episode range (e.g. \"1-12\")."));
+        toast(tr("Bitte die Auswahl prüfen.", "Please check the selection."));
         return;
       }
       const filter = picker.getFilter();
@@ -699,6 +733,7 @@
       const ranges = keys.filter((k) => typeof seasons[k] === "string");
       if (off.length) parts.push(tr("ohne S", "no S") + off.join(","));
       if (ranges.length) parts.push("S" + ranges.map((k) => k + "(" + seasons[k] + ")").join(","));
+      if (flt.from != null) parts.push(tr("ab ", "from ") + flt.from);
       if (!parts.length) parts.push(tr("Alle", "All"));
     }
     if (flt.include_movies) parts.push(tr("+Filme", "+Movies"));

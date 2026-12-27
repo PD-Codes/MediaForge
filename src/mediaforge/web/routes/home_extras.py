@@ -94,7 +94,8 @@ def register_home_extras_routes(app):
         a person beyond the display name every other user of that server can
         already see in its own picker. The list is what the *linking* UI
         offers; the check that actually protects a history is
-        mediaplayer.resolve_user(), which every read goes through.
+        mediaplayer.linked_user(), which every read goes through. "active"
+        tells the page whether the choice counts or still needs an admin.
         """
         if not mediaplayer.is_configured():
             return jsonify({"configured": False, "users": [], "linked": "",
@@ -105,6 +106,7 @@ def register_home_extras_routes(app):
             "server": cfg.get("kind", ""),
             "users": mediaplayer.list_users(),
             "linked": (_user_prefs().get("mediaplayer_user") or ""),
+            "active": bool(mediaplayer.linked_user()),
         })
 
     @app.route("/api/mediaplayer/image")
@@ -148,7 +150,7 @@ def register_home_extras_routes(app):
         out = {"period": period, "watched": {"available": False},
                "downloaded": _wrapped_downloads(username, start_iso, end_iso)}
 
-        linked = (_user_prefs().get("mediaplayer_user") or "").strip()
+        linked = mediaplayer.linked_user()
         if linked and mediaplayer.is_configured():
             try:
                 out["watched"] = mediaplayer.watch_stats(linked, start, end)

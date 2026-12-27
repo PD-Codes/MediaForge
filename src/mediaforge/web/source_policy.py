@@ -30,6 +30,7 @@ tracking defaults).
 """
 
 from .db import get_setting
+from ..home_feed import FEED_TYPES
 from ..logger import get_logger
 
 logger = get_logger(__name__)
@@ -175,7 +176,7 @@ def source_media_types(source_id, declared=None) -> tuple:
     else falls back to :data:`DEFAULT_SOURCE_MEDIA_TYPES`.
     """
     if declared:
-        clean = tuple(t for t in declared if t in ("movies", "series", "adult"))
+        clean = tuple(t for t in declared if t in FEED_TYPES)
         if clean:
             return clean
     return BUILTIN_SOURCE_MEDIA_TYPES.get(source_id, DEFAULT_SOURCE_MEDIA_TYPES)

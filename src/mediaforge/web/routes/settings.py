@@ -36,7 +36,9 @@ from ..media_kinds import normalize_kinds
 from ..dns_patch import _DNS_PRESETS
 from ..dns_patch import _apply_dns_patch
 from .. import dns_patch
+from ...reading_sources import reading_source_for
 from ..queue_worker import _validate_server_url
+from ..reading_library import holds_kind
 from ..runtime_state import SYNC_ADAPTIVE_PAUSE_MAP
 from ..runtime_state import SYNC_ADAPTIVE_UNIT_MAP
 from ..runtime_state import SYNC_RETRY_MAP
@@ -1389,14 +1391,10 @@ def register_settings_routes(app):
             logging.getLogger("mediaforge").setLevel(level)
             # Werkzeug's dev-server request logger installs its OWN handler at
             # INFO and does NOT merely inherit the root level, so lowering root
-            # to WARNING does not silence its per-request log lines. When the app
-            # booted with debug_mode=1 it runs under app.run(debug=True) (the
-            # Flask dev server), whose request logging would otherwise keep
-            # flooding the Web Console on every ~1.5s /api/console poll even after
-            # debug is switched off here. Toggle it explicitly so disabling debug
-            # actually quietens it. Note: fully leaving dev-server/reloader mode
-            # still needs a restart — the dev-server-vs-waitress choice in
-            # app.py's run() is read from MEDIAFORGE_DEBUG_MODE once at startup.
+            # to WARNING does not silence its per-request log lines. Under
+            # MEDIAFORGE_DEV_SERVER=1 they would otherwise keep flooding the Web
+            # Console on every ~1.5s /api/console poll even after debug is
+            # switched off here.
             logging.getLogger("werkzeug").setLevel(level)
             try:
                 from ...logger import set_debug_mode as _set_debug_mode
@@ -1466,7 +1464,7 @@ def register_settings_routes(app):
                                    "home_cards_per_row", "home_default_sources_off",
                                    "home_default_types_off")):
             from .browse import (_feed_clean_order, _feed_clean_list, _feed_clean_limit,
-                                 all_feed_source_ids, _FEED_ROW_SOURCES)
+                                 all_feed_source_ids, FEED_TYPES, _FEED_ROW_SOURCES)
             if "home_rows_order" in data:
                 set_setting("home_rows_order", ",".join(_feed_clean_order(data["home_rows_order"])))
             if "home_rows_hidden" in data:
@@ -1481,7 +1479,7 @@ def register_settings_routes(app):
             if "home_default_types_off" in data:
                 set_setting("home_default_types_off",
                             ",".join(_feed_clean_list(data["home_default_types_off"],
-                                                      ("series", "movies", "adult"))))
+                                                      FEED_TYPES)))
 
         # Kids mode. The PIN is digits only and 4-8 of them, so it cannot
         # become a passphrase nobody can type on a TV remote -- and "" clears
@@ -1767,6 +1765,11 @@ def register_settings_routes(app):
         `loadCustomPaths()`, static/app.js, static/autosync.js,
         static/queue.js, static/library_video.js, and static/seerr.js."""
         paths = get_custom_paths()
+        url = request.args.get("url", "")
+        reading = reading_source_for(url)
+        if reading:
+            # Only folders in which the library would find a manga or a book.
+            paths = [p for p in paths if holds_kind(p["media_kinds"], reading.kind)]
         return jsonify(
             {
                 "paths": paths,
@@ -1777,13 +1780,15 @@ def register_settings_routes(app):
                     for key, label in _mirrors.SITE_LABELS.items()
                     if _mirror_site_enabled(key)
                 ],
-                "current_site": _mirrors.site_for_url(request.args.get("url", "")),
+                "current_site": _mirrors.site_for_url(url),
+                "reading": reading.kind if reading else "",
                 # Which of those paths is the default for that site, resolved
                 # server-side (db/paths.py). Carried here so a non-browser
                 # client does not have to re-implement the default_sites CSV
                 # match that static/app.js used to own alone.
-                "default_path_id": default_custom_path_for_url(
-                    request.args.get("url", "")) or "",
+                # Nothing for manga and books: "Default" means the library
+                # folder the title is in or belongs to (reading_library.py).
+                "default_path_id": default_custom_path_for_url(url) or "",
                 # Only the kinds something actually indexes today. The registry
                 # also lists planned ones (manga, comics, music) so the sidebar
                 # can advertise them, but offering a folder to a library that

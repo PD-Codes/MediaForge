@@ -11,7 +11,7 @@
 // The contract with a page module (library_video.js, library_books.js) is
 // four globals it must define before this file's init runs:
 //
-//   LIB_KIND            "video" | "book" -- which library to ask the API for
+//   LIB_KIND            "video" | "book" | "comic" | "manga" -- which library to ask the API for
 //   LIB_SORT_KEYS       sort buttons this page offers, e.g. ["name","size"]
 //   libRender(locations)   paint everything from the given locations
 //   libUpdateSummary(locations)  fill the header pills

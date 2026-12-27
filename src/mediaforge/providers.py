@@ -88,6 +88,9 @@ class Provider:
     season_cls: Optional[Type] = None
     episode_cls: Optional[Type] = None
 
+    # Set for a manga or book source: its reading_sources.ReadingSource.
+    reading: Optional[object] = None
+
 
 PROVIDERS = [
     Provider(

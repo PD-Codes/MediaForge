@@ -104,6 +104,9 @@
   }
 
   function epLabel(e) {
+    // Chapters and books carry their number in the URL.
+    var part = (e.episode_url || "").indexOf("#") !== -1 && window.QHub.episodeCode(e.episode_url);
+    if (part) return part;
     if (e.season == null && e.episode == null) return t("Film", "Movie");
     return "S" + pad(e.season || 0) + "E" + pad(e.episode || 0);
   }

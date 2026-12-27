@@ -7,6 +7,9 @@ more.
 """
 
 import json
+import types
+
+import pytest
 
 from mediaforge.web import app as app_module
 
@@ -63,3 +66,28 @@ def test_per_request_override_still_works(app):
         from flask import request
         request.max_content_length = 10
         assert request.max_content_length == 10
+
+
+@pytest.mark.parametrize("variable,dev_server", [
+    ("MEDIAFORGE_DEBUG_MODE", False), ("MEDIAFORGE_DEV_SERVER", True),
+])
+def test_debug_logging_does_not_start_the_development_server(monkeypatch, variable, dev_server):
+    """That one has no limits at all, and shows source code to every visitor."""
+    started = []
+
+    class _Stop(Exception):
+        pass
+
+    def start(name):
+        def _start(*args, **kwargs):
+            started.append(name)
+            raise _Stop
+        return _start
+
+    monkeypatch.setattr(app_module, "create_app",
+                        lambda **kwargs: types.SimpleNamespace(run=start("flask")))
+    monkeypatch.setattr("waitress.server.create_server", start("waitress"))
+    monkeypatch.setenv(variable, "1")
+    with pytest.raises(_Stop):
+        app_module.start_web_ui(open_browser=False)
+    assert started == ["flask" if dev_server else "waitress"]

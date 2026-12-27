@@ -1,59 +1,33 @@
-// Homepage Dev Info warning banners -- dismiss-and-remember behaviour.
-// Warning-type Dev Info posts (see app.py's index() view) are rendered as
-// banner cards at the top of the homepage. Dismissing one hides it and
-// remembers the post's id in localStorage so it stays hidden across visits;
-// a newer warning post (different id) always shows even if older ones were
-// dismissed, since dismissal is tracked per-id, not globally.
+// Homepage Dev Info banners -- closing one marks the post as read.
+// app.py's index() renders unread posts only, so a closed banner stays away for
+// this account on every device, exactly like one marked as read on the Dev
+// Infos page.
 
 (function devInfoWarningBanners() {
-  const STORAGE_KEY = "mediaforge_dismissed_devinfo_warnings";
   const container = document.getElementById("devinfoWarningBanners");
-  if (!container) return; // no active warnings on this page load
+  if (!container) return; // nothing to announce on this page load
 
-  function getDismissed() {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      const parsed = raw ? JSON.parse(raw) : [];
-      return Array.isArray(parsed) ? parsed : [];
-    } catch (e) {
-      return [];
-    }
-  }
-
-  function addDismissed(id) {
-    const dismissed = getDismissed();
-    const idStr = String(id);
-    if (!dismissed.includes(idStr)) {
-      dismissed.push(idStr);
-      try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(dismissed));
-      } catch (e) { /* localStorage unavailable (private mode, quota, ...) -- ignore */ }
-    }
-  }
-
-  // Remove the card, and the wrapper along with the last one: an empty wrapper
-  // keeps its bottom margin, which stayed behind as a blank strip above the
-  // search bar.
-  function removeBanner(banner) {
+  function dismiss(banner) {
+    // Bodiless POST, see devinfo_important.js's markRead().
+    fetch("/api/devinfos/" + encodeURIComponent(banner.dataset.devinfoId) + "/read", { method: "POST" })
+      .then(function () { if (typeof updateDevInfoBadge === "function") updateDevInfoBadge(); })
+      .catch(function () { /* offline -- it is back on the next visit */ });
     banner.remove();
+    // An empty wrapper keeps its padding, which stayed behind as a blank strip
+    // above the search bar.
     if (!container.childElementCount) container.remove();
   }
 
-  const dismissedIds = getDismissed();
-  const banners = container.querySelectorAll(".devinfo-warning-banner");
+  // Closed in this browser before the read state moved to the account. The list
+  // stays where it is: every account in this browser used to share it.
+  let old = [];
+  try {
+    old = [].concat(JSON.parse(localStorage.getItem("mediaforge_dismissed_devinfo_warnings")) || []);
+  } catch (e) { /* no localStorage, or not our JSON */ }
 
-  banners.forEach(function (banner) {
-    const id = banner.getAttribute("data-devinfo-id");
-    if (id != null && dismissedIds.includes(String(id))) {
-      removeBanner(banner);
-      return;
-    }
-
-    const dismissBtn = banner.querySelector(".devinfo-warning-dismiss");
-    if (!dismissBtn) return;
-    dismissBtn.addEventListener("click", function () {
-      removeBanner(banner);
-      if (id != null) addDismissed(id);
-    });
+  container.querySelectorAll(".devinfo-warning-banner").forEach(function (banner) {
+    if (old.includes(banner.dataset.devinfoId)) { dismiss(banner); return; }
+    banner.querySelector(".devinfo-warning-dismiss")
+      .addEventListener("click", function () { dismiss(banner); });
   });
 })();

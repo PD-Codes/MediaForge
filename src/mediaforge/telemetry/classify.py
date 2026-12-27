@@ -484,6 +484,8 @@ _NOT_A_DEFECT_PATTERNS = _CORRUPT_SOURCE_PATTERNS + (
     # list must not hide the real one next to it.
     re.compile(r"^Unsupported URL: "),
     re.compile(r"^(Provider )?'[^']+' (is )?not available for "),
+    # A queued chapter whose module was switched off or removed (queue_worker.py).
+    re.compile(r"^Das Modul für diese Quelle ist ausgeschaltet"),
     # NOT here on purpose: "Invalid <site> ... URL". resolve_provider() has
     # accepted the link by then, so our own patterns contradict each other.
 )

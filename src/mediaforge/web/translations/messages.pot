@@ -1437,6 +1437,10 @@ msgstr ""
 msgid "Reset to the factory default"
 msgstr ""
 
+#: src/mediaforge/web/templates/_start_page_form.html:43
+msgid "Books"
+msgstr ""
+
 #: src/mediaforge/web/templates/_stats_body.html:10
 #: src/mediaforge/web/templates/monitoring.html:39
 msgid "Overview of your download activity"
@@ -2652,6 +2656,103 @@ msgstr ""
 
 #: src/mediaforge/web/templates/base.html:2115
 msgid "Scroll"
+msgstr ""
+
+#: src/mediaforge/web/templates/base.html:2167
+msgid "Direction"
+msgstr ""
+
+#: src/mediaforge/web/templates/base.html:2169
+msgid "As the chapter says"
+msgstr ""
+
+#: src/mediaforge/web/templates/base.html:2170
+msgid "Left to right"
+msgstr ""
+
+#: src/mediaforge/web/templates/base.html:2171
+msgid "Right to left"
+msgstr ""
+
+#: src/mediaforge/web/templates/base.html:2163
+msgid "All pages below each other"
+msgstr ""
+
+#: src/mediaforge/web/templates/base.html:2161
+msgctxt "reader pages"
+msgid "Single"
+msgstr ""
+
+#: src/mediaforge/web/templates/base.html:2162
+msgctxt "reader pages"
+msgid "Double"
+msgstr ""
+
+#: src/mediaforge/web/templates/base.html:2163
+msgctxt "reader pages"
+msgid "Strip"
+msgstr ""
+
+#: src/mediaforge/web/templates/base.html:2047
+msgid "Search in the book"
+msgstr ""
+
+#: src/mediaforge/web/templates/base.html:2096
+msgid "Contents"
+msgstr ""
+
+#: src/mediaforge/web/templates/base.html:2098
+msgid "Highlights"
+msgstr ""
+
+#: src/mediaforge/web/templates/base.html:2109
+msgid "Copy all"
+msgstr ""
+
+#: src/mediaforge/web/templates/base.html:2115
+msgid "Word or phrase"
+msgstr ""
+
+#: src/mediaforge/web/templates/base.html:2124
+msgid "Selected passage"
+msgstr ""
+
+#: src/mediaforge/web/templates/base.html:2131
+msgid "Note"
+msgstr ""
+
+#: src/mediaforge/web/templates/base.html:2143
+msgid "Go to this place"
+msgstr ""
+
+#: src/mediaforge/web/templates/base.html:2234
+msgid "Page"
+msgstr ""
+
+#: src/mediaforge/web/templates/base.html:2246
+msgid "Dark pages"
+msgstr ""
+
+#: src/mediaforge/web/templates/base.html:2298
+msgid "Fit to width"
+msgstr ""
+
+#: src/mediaforge/web/templates/base.html:2299
+msgid "Show the whole page"
+msgstr ""
+
+#: src/mediaforge/web/templates/base.html:2291
+msgid "Position in the book"
+msgstr ""
+
+#: src/mediaforge/web/templates/base.html:2271
+msgctxt "reader pages"
+msgid "One"
+msgstr ""
+
+#: src/mediaforge/web/templates/base.html:2272
+msgctxt "reader pages"
+msgid "Two"
 msgstr ""
 
 #: src/mediaforge/web/templates/calendar.html:17
@@ -4440,6 +4541,10 @@ msgstr ""
 msgid "Unlock"
 msgstr ""
 
+#: src/mediaforge/web/templates/index.html:782
+msgid "Continue reading"
+msgstr ""
+
 #: src/mediaforge/web/templates/integrations.html:13
 msgid "Connect external services"
 msgstr ""
@@ -5573,6 +5678,30 @@ msgstr ""
 msgid "Issues"
 msgstr ""
 
+#: src/mediaforge/web/templates/library_comics.html:27
+msgid "Search series, publisher or chapter…"
+msgstr ""
+
+#: src/mediaforge/web/templates/library_comics.html:47
+msgid "Series with more than one chapter"
+msgstr ""
+
+#: src/mediaforge/web/templates/library_comics.html:48
+msgid "Single chapters and one-shots"
+msgstr ""
+
+#: src/mediaforge/web/templates/library_comics.html:59
+msgid "Every chapter on its own card"
+msgstr ""
+
+#: src/mediaforge/web/templates/library_comics.html:59
+msgid "Single chapters"
+msgstr ""
+
+#: src/mediaforge/web/templates/library_comics.html:67
+msgid "Sort by chapter count, or by date added in the single-chapter view"
+msgstr ""
+
 #: src/mediaforge/web/templates/library_hub.html:15
 msgid "Every media type has its own library. Pick one to browse it."
 msgstr ""
@@ -6571,6 +6700,12 @@ msgstr ""
 
 #: src/mediaforge/web/templates/profile.html:232
 msgid "Not linked"
+msgstr ""
+
+#: src/mediaforge/web/templates/profile.html:260
+msgid ""
+"An administrator has to approve this choice first. Until then, MediaForge "
+"uses its own playback positions."
 msgstr ""
 
 #: src/mediaforge/web/templates/profile.html:261

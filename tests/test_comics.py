@@ -1072,8 +1072,8 @@ def test_volume_and_year_are_separated():
 
 
 def test_issue_order_is_numeric_and_specials_sort_last():
-    order = sorted(["10", "2", "1", "1.5", "0", "Annual 2", "Special"], key=issue_sort_key)
-    assert order == ["0", "1", "1.5", "2", "10", "Special", "Annual 2"]
+    order = sorted(["10", "2-3", "2", "1a", "1", "1.5", "0", "Annual 2", "Special"], key=issue_sort_key)
+    assert order == ["0", "1", "1a", "1.5", "2", "2-3", "10", "Special", "Annual 2"]
 
 
 def test_zero_padding_does_not_split_a_run():

@@ -12,6 +12,7 @@ re-fetch the subscription on their own schedule), so an event per request
 would report "a request came in" instead of "the feature was used".
 """
 
+from ...reading_sources import reading_source_for
 from ..db import delete_calendar_episodes_except
 from ..db import get_all_library_cache_shared
 from ..db import get_autosync_jobs
@@ -583,7 +584,8 @@ def _calendar_watcher_loop():
             autosync_jobs = get_autosync_jobs()
             priority_titles = []
             for job in autosync_jobs:
-                if job.get("enabled") == 1:
+                # A manga is not the anime TMDB would find under its name.
+                if job.get("enabled") == 1 and not reading_source_for(job.get("series_url")):
                     t = (job.get("title") or "").strip()
                     if t:
                         priority_titles.append(t)
@@ -867,7 +869,7 @@ def collect_calendar_events(api_key, country, ui_lang, username, is_admin):
     job_id_by_tmdb_id = {}
     title_by_tmdb_id = {}
     for job in jobs:
-        if job.get("enabled") != 1:
+        if job.get("enabled") != 1 or reading_source_for(job.get("series_url")):
             continue
         title = (job.get("title") or "").strip()
         if not title:

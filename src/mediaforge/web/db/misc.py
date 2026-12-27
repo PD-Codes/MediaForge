@@ -1,4 +1,4 @@
-"""Watch progress, reading progress and bookmarks, uptime heartbeats, dev infos.
+"""Watch progress, reading progress, bookmarks and highlights, uptime heartbeats, dev infos.
 
 Part of the ``mediaforge.web.db`` package -- see its ``__init__`` for why the
 former single 6939-line ``db.py`` was split up and how the public API stayed
@@ -458,6 +458,122 @@ def delete_reading_bookmark(book_key: str, location: str, username=None) -> None
         conn.close()
 
 
+# ══════════════════════════════════════════════════════════════════════════
+#  Highlights and notes (EPUB)
+# ══════════════════════════════════════════════════════════════════════════
+#  The passage's own words are stored next to its CFI: they are what the list
+#  shows and copies, and how the reader notices that the CFI points somewhere
+#  else in another rendering of the same book.
+
+_CREATE_READING_HIGHLIGHTS_TABLE = """
+CREATE TABLE IF NOT EXISTS reading_highlights (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    username   TEXT    NOT NULL DEFAULT '',
+    book_key   TEXT    NOT NULL,
+    location   TEXT    NOT NULL,
+    text       TEXT    NOT NULL DEFAULT '',
+    note       TEXT    NOT NULL DEFAULT '',
+    color      TEXT    NOT NULL DEFAULT 'yellow',
+    chapter    TEXT    NOT NULL DEFAULT '',
+    percent    REAL    NOT NULL DEFAULT 0,
+    created_at TEXT    NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(book_key, username, location)
+)
+"""
+
+HIGHLIGHT_COLORS = ("yellow", "green", "blue", "pink")
+MAX_HIGHLIGHTS_PER_BOOK = 500
+
+
+def init_reading_highlights_db() -> None:
+    MEDIAFORGE_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    conn = get_db()
+    try:
+        # The UNIQUE constraint's index leads with book_key, which every query
+        # here filters on.
+        conn.execute(_CREATE_READING_HIGHLIGHTS_TABLE)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def add_reading_highlight(book_key, location, text, note="", color="yellow",
+                          chapter="", percent=0.0, username=None):
+    """Store a highlight and return its id, or None when the book is full.
+
+    Marking the same passage again changes the one that is there, and never
+    empties its note.
+    """
+    user = _normalize_user(username)
+    conn = get_db()
+    try:
+        others = conn.execute(
+            "SELECT COUNT(*) AS n FROM reading_highlights "
+            "WHERE username = ? AND book_key = ? AND location != ?",
+            (user, book_key, location),
+        ).fetchone()["n"]
+        if others >= MAX_HIGHLIGHTS_PER_BOOK:
+            return None
+        conn.execute(
+            """INSERT INTO reading_highlights
+                    (username, book_key, location, text, note, color, chapter, percent)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(book_key, username, location) DO UPDATE SET
+                    color = excluded.color,
+                    note  = CASE WHEN excluded.note = '' THEN note ELSE excluded.note END""",
+            (user, book_key, location, text, note, color, chapter, float(percent)),
+        )
+        conn.commit()
+        return conn.execute(
+            "SELECT id FROM reading_highlights "
+            "WHERE username = ? AND book_key = ? AND location = ?",
+            (user, book_key, location),
+        ).fetchone()["id"]
+    finally:
+        conn.close()
+
+
+def list_reading_highlights(book_key: str, username=None) -> list:
+    conn = get_db()
+    try:
+        rows = conn.execute(
+            "SELECT id, location, text, note, color, chapter, percent, created_at "
+            "FROM reading_highlights WHERE username = ? AND book_key = ? "
+            "ORDER BY percent ASC, id ASC",
+            (_normalize_user(username), book_key),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [dict(r) for r in rows]
+
+
+def update_reading_highlight(highlight_id: int, color=None, note=None, username=None) -> bool:
+    """Change color and/or note; False when this account has no such highlight."""
+    conn = get_db()
+    try:
+        done = conn.execute(
+            "UPDATE reading_highlights SET color = COALESCE(?, color), note = COALESCE(?, note) "
+            "WHERE id = ? AND username = ?",
+            (color, note, highlight_id, _normalize_user(username)),
+        ).rowcount
+        conn.commit()
+    finally:
+        conn.close()
+    return done > 0
+
+
+def delete_reading_highlight(highlight_id: int, username=None) -> None:
+    conn = get_db()
+    try:
+        conn.execute(
+            "DELETE FROM reading_highlights WHERE id = ? AND username = ?",
+            (highlight_id, _normalize_user(username)),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def init_uptime_db():
     """Create the uptime_heartbeats table used by the UpTime monitor."""
     MEDIAFORGE_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
@@ -722,10 +838,10 @@ CREATE TABLE IF NOT EXISTS devinfo_posts (
 )
 """
 
-# Read-state lives in its own table, deliberately separate from devinfo_posts:
-# replace_devinfo_posts() below does a full DELETE + reinsert of that table on
-# every poll round (every 5 min, plus on-page-visit), so a "read" flag stored
-# as a column on devinfo_posts would get silently wiped the next time the feed
+# Read-state is per account and lives in its own table, deliberately separate
+# from devinfo_posts: replace_devinfo_posts() below does a full DELETE +
+# reinsert of that table on every poll round (every 5 min, plus on-page-visit),
+# so a "read" flag stored there would get silently wiped the next time the feed
 # refreshes. Keying this table by the post's own id (not a local rowid) means
 # a read post stays read across those wipes, as long as the remote server
 # keeps handing back the same id for it.
@@ -738,16 +854,19 @@ CREATE TABLE IF NOT EXISTS devinfo_posts (
 # exactly this reason. The stale numeric rows left over from before that
 # change need no migration: replace_devinfo_posts() prunes every read id that
 # is not in the current batch, and after the switch no batch contains them.
+# user_id 0 is the no-auth pseudo-user, as in user_ui_prefs.
 _CREATE_DEVINFO_READ_TABLE = """
-CREATE TABLE IF NOT EXISTS devinfo_read (
-    id      TEXT    PRIMARY KEY,
-    read_at INTEGER
+CREATE TABLE IF NOT EXISTS devinfo_user_read (
+    post_id TEXT    NOT NULL,
+    user_id INTEGER NOT NULL,
+    read_at INTEGER,
+    PRIMARY KEY (post_id, user_id)
 )
 """
 
 
 def init_devinfos_db():
-    """Create the devinfo_posts + devinfo_read tables used by the Dev Info feed."""
+    """Create the devinfo_posts + devinfo_user_read tables used by the Dev Info feed."""
     MEDIAFORGE_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     conn = get_db()
     try:
@@ -769,6 +888,16 @@ def init_devinfos_db():
                 conn.execute(f"ALTER TABLE devinfo_posts ADD COLUMN {_col} TEXT")
             except Exception:
                 pass  # column already exists
+        # Migration: the read state used to be shared by the whole instance.
+        # What was read then stays read for every account that existed.
+        try:
+            conn.execute("INSERT OR IGNORE INTO devinfo_user_read (post_id, user_id, read_at) "
+                         "SELECT id, 0, read_at FROM devinfo_read")
+            conn.execute("INSERT OR IGNORE INTO devinfo_user_read (post_id, user_id, read_at) "
+                         "SELECT r.id, u.id, r.read_at FROM devinfo_read r CROSS JOIN users u")
+        except sqlite3.OperationalError:
+            pass  # already migrated, or no users table with authentication off
+        conn.execute("DROP TABLE IF EXISTS devinfo_read")
         conn.commit()
     finally:
         conn.close()
@@ -783,9 +912,11 @@ def replace_devinfo_posts(posts):
     type, author, remote_created_at (already mapped from the remote payload's
     ``created_at`` by the caller).
 
-    Also prunes devinfo_read down to only the ids still present in this batch
-    -- otherwise a post that's gone (deleted upstream, or an old id that will
-    never come back) leaves a permanent, pointless row behind.
+    Also prunes devinfo_user_read down to only the ids still present in this
+    batch -- otherwise a post that's gone (deleted upstream, or an old id that
+    will never come back) leaves a permanent, pointless row behind. Not for an
+    empty batch: that may be a hiccup of the server, and every confirmed notice
+    would come back with the next full answer.
     """
     import time as _t
     now = int(_t.time())
@@ -815,61 +946,75 @@ def replace_devinfo_posts(posts):
                     p.get("release_published_at"),
                 ),
             )
-        current_ids = [str(p.get("id")) for p in posts]
-        if current_ids:
-            placeholders = ",".join("?" * len(current_ids))
-            conn.execute(
-                f"DELETE FROM devinfo_read WHERE id NOT IN ({placeholders})",
-                current_ids,
-            )
-        else:
-            conn.execute("DELETE FROM devinfo_read")
+        if posts:
+            conn.execute("DELETE FROM devinfo_user_read "
+                         "WHERE post_id NOT IN (SELECT id FROM devinfo_posts)")
         conn.commit()
     finally:
         conn.close()
 
 
-def get_devinfo_posts():
+# What an account has read, plus everything published before it existed: a
+# new account must not start with a pile of old notices. Binds the account's
+# created_at, then its id.
+_DEVINFO_IS_READ = (
+    "(COALESCE(datetime(p.remote_created_at) < ?, 0) OR EXISTS ("
+    "SELECT 1 FROM devinfo_user_read r WHERE r.post_id = p.id AND r.user_id = ?))"
+)
+
+
+def _account_created_at(conn, user_id) -> str:
+    try:
+        row = conn.execute("SELECT created_at FROM users WHERE id = ?", (user_id,)).fetchone()
+    except sqlite3.OperationalError:  # no users table with authentication off
+        row = None
+    return (row["created_at"] if row else "") or ""
+
+
+def get_devinfo_posts(user_id):
     """Return all cached Dev Info posts as a list of dicts, newest first.
 
-    Each dict includes ``is_read`` (bool) from a LEFT JOIN against
-    devinfo_read -- a post with no matching row there is unread.
+    Each dict includes ``is_read`` (bool, for this account) and ``is_old``
+    (bool, published more than 30 days ago).
     """
     conn = get_db()
     try:
         rows = conn.execute(
             "SELECT p.id, p.title, p.body, p.type, p.author, p.remote_created_at, "
             "p.fetched_at, p.release_tag, p.release_name, p.release_notes, "
-            "p.release_url, p.release_published_at, (r.id IS NOT NULL) AS is_read "
-            "FROM devinfo_posts p LEFT JOIN devinfo_read r ON r.id = p.id "
-            "ORDER BY p.remote_created_at DESC, p.fetched_at DESC"
+            f"p.release_url, p.release_published_at, {_DEVINFO_IS_READ} AS is_read, "
+            "COALESCE(datetime(p.remote_created_at) < datetime('now', '-30 days'), 0) AS is_old "
+            "FROM devinfo_posts p "
+            "ORDER BY p.remote_created_at DESC, p.fetched_at DESC",
+            (_account_created_at(conn, user_id), user_id),
         ).fetchall()
         out = []
         for row in rows:
             d = dict(row)
             d["is_read"] = bool(d["is_read"])
+            d["is_old"] = bool(d["is_old"])
             out.append(d)
         return out
     finally:
         conn.close()
 
 
-def get_devinfo_count():
-    """Return the number of *unread* cached Dev Info posts (for the sidebar badge)."""
+def get_devinfo_count(user_id):
+    """Return how many cached Dev Info posts this account has not read (sidebar badge)."""
     conn = get_db()
     try:
         row = conn.execute(
-            "SELECT COUNT(*) AS n FROM devinfo_posts p "
-            "WHERE p.id NOT IN (SELECT id FROM devinfo_read)"
+            f"SELECT COUNT(*) AS n FROM devinfo_posts p WHERE NOT {_DEVINFO_IS_READ}",
+            (_account_created_at(conn, user_id), user_id),
         ).fetchone()
         return (row["n"] if row else 0) or 0
     finally:
         conn.close()
 
 
-def mark_devinfo_read(post_id) -> bool:
-    """Mark a single Dev Info post as read. Idempotent -- marking an already-read
-    (or nonexistent) id again is a harmless no-op.
+def mark_devinfo_read(post_id, user_id) -> bool:
+    """Mark a single Dev Info post as read for one account. Idempotent -- marking
+    an already-read (or nonexistent) id again is a harmless no-op.
 
     Returns True if the post id exists in devinfo_posts (so the caller can
     tell a real post from a stale/garbage id), False otherwise -- the read
@@ -885,8 +1030,8 @@ def mark_devinfo_read(post_id) -> bool:
             "SELECT 1 FROM devinfo_posts WHERE id = ?", (str(post_id),)
         ).fetchone() is not None
         conn.execute(
-            "INSERT OR IGNORE INTO devinfo_read (id, read_at) VALUES (?, ?)",
-            (str(post_id), int(_t.time())),
+            "INSERT OR IGNORE INTO devinfo_user_read (post_id, user_id, read_at) VALUES (?, ?, ?)",
+            (str(post_id), user_id, int(_t.time())),
         )
         conn.commit()
         return exists

@@ -283,6 +283,8 @@
     <div class="episodes-header" id="episodesHeader">
       <h3 id="episodesHeading">{{ _('Episodes') }}</h3>
       <div style="display: flex; align-items: center; gap: 16px; flex-wrap: wrap;">
+        {# Only for manga that can be read online; app.js names the chapter. #}
+        <button type="button" class="btn btn-ghost" id="readingResumeBtn" hidden></button>
         <label class="select-all-label">
           <input type="checkbox" class="chb-main" id="selectAll" onchange="toggleSelectAll()" />
           {{ _('Select all') }}

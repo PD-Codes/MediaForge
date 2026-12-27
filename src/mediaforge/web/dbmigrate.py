@@ -359,6 +359,7 @@ def verify_snapshot(snapshot_id: str) -> dict:
 
             for table in ("users", "app_settings", "download_queue", "favourites",
                           "autosync_jobs", "download_history", "watch_progress",
+                          "reading_progress", "reading_bookmarks", "reading_highlights",
                           "custom_paths"):
                 if table_exists(conn, table):
                     result["tables"][table] = conn.execute(

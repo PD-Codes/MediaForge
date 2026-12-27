@@ -98,6 +98,11 @@ body.modal-open {
   -webkit-overflow-scrolling: touch;
   padding-right: 4px;
 }
+.devinfo-important-scroll:focus-visible {
+  outline: 2px solid var(--accent, #7c3aed);
+  outline-offset: 4px;
+  border-radius: var(--radius-sm, 6px);
+}
 
 .devinfo-important-post + .devinfo-important-post {
   margin-top: 16px;

@@ -31,6 +31,7 @@ payload therefore carries both -- ``*_key`` for the built-ins, plain text for
 modules -- and the client prefers the key when one is present.
 """
 
+from ..age_gate import filter_downloads
 from ..db import get_custom_paths
 from ..db import get_download_history
 from ..db import get_encoding_badge_count
@@ -38,6 +39,7 @@ from ..db import get_queue_stats
 from ..db import get_queue_with_status
 from ..db import get_upscale_badge_count
 from ..db import register_ui_pref_key
+from ..request_context import anonymise_foreign_rows
 from ..request_context import get_current_user_info
 from ..runtime_state import is_queue_paused
 from ...home_panels import PANEL_ACTIONS
@@ -157,7 +159,8 @@ def _clean_view(raw) -> dict:
     if not isinstance(raw, dict):
         return empty
     stats = []
-    for entry in (raw.get("stats") or [])[:6]:
+    # Seven: the library panel's four figures plus its three reading shelves.
+    for entry in (raw.get("stats") or [])[:7]:
         if not isinstance(entry, dict):
             continue
         stats.append({
@@ -369,7 +372,11 @@ def _panel_queue() -> dict:
     by_status = stats.get("by_status") or {}
     paused = is_queue_paused()
     items = []
-    for entry in get_queue_with_status(("running", "queued"), PANEL_MAX_ITEMS):
+    # Like the queue hub: another account's row has no title.
+    rows = anonymise_foreign_rows(
+        get_queue_with_status(("running", "queued"), PANEL_MAX_ITEMS),
+        ("status", "current_episode", "total_episodes"))
+    for entry in filter_downloads(rows):
         total = entry.get("total_episodes") or 0
         current = entry.get("current_episode") or 0
         running = entry.get("status") == "running"
@@ -401,9 +408,11 @@ def _panel_queue() -> dict:
 
 
 def _panel_activity() -> dict:
-    entries, _total = get_download_history(username=None, limit=_RECENT_MAX_ITEMS)
+    username, is_admin = get_current_user_info()
+    entries, _total = get_download_history(username=None if is_admin else username,
+                                           limit=_RECENT_MAX_ITEMS)
     items = []
-    for entry in entries or []:
+    for entry in filter_downloads(entries or []):
         status = (entry.get("status") or "").lower()
         key, args = _ago(entry.get("finished_at") or entry.get("created_at"))
         items.append({
@@ -428,30 +437,50 @@ def _panel_library() -> dict:
     library is worse than either number being slightly off, and stats.py's
     _compute_media_stats() counts per FILE with de-duplication, so it does not
     agree with the page.
+
+    The reading shelves each add their count and their newest entries, but only
+    while there is something on them.
     """
+    from ..age_gate import filter_library_titles
     from ..db import get_all_library_cache_shared
-    from ..media_kinds import KIND_VIDEO
-    from .library import lib_path_keys_for_kind, lib_iter_cached_titles
+    from ..groups import scope_allows
+    from ..media_kinds import KIND_BOOK, KIND_COMIC, KIND_MANGA, KIND_VIDEO
+    from .browse import reading_shelf
+    from .library import lib_current_scope, lib_iter_cached_titles, lib_path_keys_for_kind
     series = movies = episodes = 0
+    shelf_stats = []
     total_size = 0
     newest = []
     try:
         active = lib_path_keys_for_kind(KIND_VIDEO)
+        scope = lib_current_scope()
+        found = []
         for path_key, entry in (get_all_library_cache_shared() or {}).items():
-            if path_key not in active:
-                continue          # leftover of a removed scan target
+            if path_key not in active or not scope_allows(scope, path_key):
+                continue          # removed scan target / not this account's
             # A cache entry is a dict, and with language separation on the
             # titles hide under lang_folders -- iterating entry["data"] gave
             # the key strings, which is why this panel reported "1 title".
-            for title in lib_iter_cached_titles(entry.get("data")):
-                total_size += int(title.get("total_size") or 0)
-                if title.get("is_movie"):
-                    movies += 1
-                else:
-                    series += 1
-                    episodes += int(title.get("total_episodes") or 0)
-                if title.get("added_at"):
-                    newest.append(title)
+            found.extend(lib_iter_cached_titles(entry.get("data")))
+        for title in filter_library_titles(found):
+            total_size += int(title.get("total_size") or 0)
+            if title.get("is_movie"):
+                movies += 1
+            else:
+                series += 1
+                episodes += int(title.get("total_episodes") or 0)
+            if title.get("added_at"):
+                newest.append(title)
+        for kind, label_key, name, href in (
+                (KIND_MANGA, "hp_manga", "series", "/library/manga"),
+                (KIND_COMIC, "hp_comics", "series", "/library/comics"),
+                (KIND_BOOK, "hp_books", "title", "/library/books")):
+            shelf = filter_library_titles([
+                {"folder": entry.get(name), "added_at": entry.get("added_at"), "href": href}
+                for entry in reading_shelf(kind, scope)])
+            if shelf:
+                shelf_stats.append({"label_key": label_key, "value": str(len(shelf))})
+                newest.extend(entry for entry in shelf if entry["added_at"])
     except Exception:
         logger.debug("[HomePanels] library panel failed", exc_info=True)
     newest.sort(key=lambda t: t.get("added_at") or 0, reverse=True)
@@ -459,12 +488,13 @@ def _panel_library() -> dict:
     for title in newest[:_RECENT_MAX_ITEMS]:
         key, args = _ago(title.get("added_at"))
         items.append({"title": title.get("folder") or "", "sub_key": key,
-                      "sub_args": args, "href": "/library"})
+                      "sub_args": args, "href": title.get("href") or "/library"})
     return {
         "stats": [
             {"label_key": "hp_series", "value": str(series)},
             {"label_key": "hp_episodes", "value": str(episodes)},
             {"label_key": "hp_movies", "value": str(movies)},
+            *shelf_stats,
             {"label_key": "hp_size", "value": _human_size(total_size)},
         ],
         "items": items,
@@ -546,7 +576,7 @@ def _panel_wrapped() -> dict:
     positions: those only know about files MediaForge downloaded and played,
     so they would understate the number and quietly make the panel lie.
     """
-    from .home_extras import _period_bounds, _user_prefs, _wrapped_downloads
+    from .home_extras import _period_bounds, _wrapped_downloads
     from .. import mediaplayer
     from ..request_context import get_current_user_info
 
@@ -558,7 +588,7 @@ def _panel_wrapped() -> dict:
     start, _end, start_iso, end_iso, period = _period_bounds("")
     dl = _wrapped_downloads(username, start_iso, end_iso)
     watched = {"available": False}
-    linked = (_user_prefs().get("mediaplayer_user") or "").strip()
+    linked = mediaplayer.linked_user()
     if linked and mediaplayer.is_configured():
         try:
             watched = mediaplayer.watch_stats(linked, start, int(_end))
@@ -852,7 +882,13 @@ def _render_panel(panel_id, label, label_key, view) -> dict:
 
 
 def _badges(is_admin) -> dict:
-    """Every panel's badge number, cached per process for _BADGE_TTL seconds.
+    """Every panel's badge number. The library's is the only one that depends on
+    the account (its scope and age limit)."""
+    return dict(_shared_badges(is_admin), library=_safe_count(_library_badge))
+
+
+def _shared_badges(is_admin) -> dict:
+    """The other badges, cached per process for _BADGE_TTL seconds.
 
     Cached across accounts on purpose: every badge here counts something
     instance-wide (queue length, failed downloads), never anything personal --
@@ -866,7 +902,7 @@ def _badges(is_admin) -> dict:
             return dict(_badge_cache["values"])
     values = {}
     for pid, _key, _view, badge, admin_only, _icon in _BUILTIN_PANELS:
-        if badge is None or (admin_only and not is_admin):
+        if badge in (None, _library_badge) or (admin_only and not is_admin):
             continue
         values[pid] = _safe_count(badge)
     for panel in iter_home_panels():

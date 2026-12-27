@@ -34,6 +34,12 @@ def init_tmdb_cache_db() -> None:
             "CREATE INDEX IF NOT EXISTS idx_tmdb_cache_cached_at "
             "ON tmdb_cache(cached_at)"
         )
+        # Age ratings outlive the entry they came with: an age limit that
+        # forgets every title after a day is none.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS title_ratings ("
+            "title_key TEXT PRIMARY KEY, tmdb_id INTEGER, fsk TEXT NOT NULL)"
+        )
         # Remove expired entries so the table does not grow unboundedly
         conn.execute(
             "DELETE FROM tmdb_cache WHERE cached_at < strftime('%s', 'now') - 86400"
@@ -190,7 +196,30 @@ def set_tmdb_cache(cache_key: str, data: dict) -> None:
             """,
             (cache_key, _json.dumps(data, ensure_ascii=False), _time.time()),
         )
+        if data.get("fsk"):
+            # The key without its last part, the UI language.
+            conn.execute(
+                "INSERT OR REPLACE INTO title_ratings (title_key, tmdb_id, fsk) VALUES (?, ?, ?)",
+                (cache_key.rsplit("|||", 1)[0], data.get("tmdb_id"), str(data["fsk"])),
+            )
         conn.commit()
+    finally:
+        conn.close()
+
+
+def get_title_ratings(titles, country) -> dict:
+    """{title: {"tmdb_id", "fsk"}} for the titles TMDB has had a rating for."""
+    keys = {title + "|||" + country: title for title in titles}
+    conn = get_db()
+    try:
+        out = {}
+        for chunk, placeholders in _sql_chunks(list(keys)):
+            for row in conn.execute(
+                f"SELECT title_key, tmdb_id, fsk FROM title_ratings WHERE title_key IN ({placeholders})",
+                chunk,
+            ):
+                out[keys[row["title_key"]]] = {"tmdb_id": row["tmdb_id"], "fsk": row["fsk"]}
+        return out
     finally:
         conn.close()
 

@@ -142,6 +142,15 @@ test = [
   "pytest>=8",
 ]
 
+[dependency-groups]
+# The tools the release workflow runs, listed here so that uv.lock pins them as
+# well. Not a default group: `uv sync` (Docker) does not install it.
+build = [
+  "build",
+  "pyinstaller",
+  "setuptools>=77",
+]
+
 [tool.uv]
 # Security floors, not feature requirements. `uv lock` on its own keeps a
 # resolved version forever unless something forces it up, so a transitive

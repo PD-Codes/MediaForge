@@ -44,6 +44,7 @@ _TEXT_FIELDS = {
     "LanguageISO": "language",
     "Web": "web",
     "Summary": "summary",
+    "Format": "format",
 }
 
 # Credit roles, in the order a cover normally lists them.
@@ -124,9 +125,10 @@ def parse_bytes(raw: bytes) -> dict:
         out["page_count"] = int(pages)
 
     # "Manga" is a yes/no that also encodes reading direction:
-    # "YesAndRightToLeft" means the reader should page right-to-left.
+    # "YesAndRightToLeft" means the reader should page right-to-left. "Unknown"
+    # is the schema's default value and says nothing.
     manga = _text(root.find("Manga"))
-    if manga:
+    if manga and manga.lower() != "unknown":
         out["manga"] = manga.lower().startswith("yes")
         if "righttoleft" in manga.lower().replace(" ", ""):
             out["rtl"] = True

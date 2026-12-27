@@ -43,6 +43,11 @@ const hanimeNewGrid = document.getElementById("hanimeNewGrid");
 const hanimeTrendingGrid = document.getElementById("hanimeTrendingGrid");
 
 let currentSeasons = [];
+// Set while the open title comes from a manga or book source: {kind, online},
+// see /api/series. Its "seasons" are its languages. Only the chosen one is
+// listed: every other list would be another request to the site.
+let currentReading = null;
+const READING_LANG_KEY = "mf-reading-lang";
 let currentSeriesTitle = "";
 let currentSeriesUrl = "";
 let currentSeriesCoverUrl = "";
@@ -612,10 +617,18 @@ function _customPathFieldDisplay(value) {
 
 async function loadCustomPaths() {
   if (!customPathSelect) return;
+  const seq = _seriesLoadSeq;
   try {
     const url = currentSeriesUrl ? "?url=" + encodeURIComponent(currentSeriesUrl) : "";
     const resp = await fetch("/api/custom-paths" + url);
     const data = await resp.json();
+    if (seq !== _seriesLoadSeq) return; // another title is open by now
+    // This answer does not wait for the site: a manga's window stops naming
+    // episodes and hosters long before /api/series is back.
+    if (data.reading && !currentReading) {
+      currentReading = { kind: data.reading, online: false };
+      applyReadingMode();
+    }
     const paths = data.paths || [];
     _customPathsCache = paths;
     // Which path a NEW Auto-Sync job opens on (Settings -> Auto-Sync).
@@ -640,6 +653,21 @@ async function loadCustomPaths() {
   } catch (e) {
     /* best-effort */
   }
+}
+
+// Loose title keys of what is on the manga and the book shelf.
+const readingShelves = { manga: [], books: [] };
+
+/** Is this manga or book in the library? *type* is a source's media type. */
+function mfOnReadingShelf(type, title) {
+  const key = _looseTitleKey(title);
+  return (readingShelves[type] || []).some((name) => _looseFolderHolds(name, key));
+}
+window.mfOnReadingShelf = mfOnReadingShelf;
+
+/** "manga" or "books" if a source publishes those instead of videos, else "". */
+function mfReadingType(source) {
+  return ((source || {}).media_types || []).find((type) => type in readingShelves) || "";
 }
 
 let _dlFoldersPromise = null;
@@ -677,6 +705,9 @@ async function _fetchDownloadedFolders() {
     // through the library (web/library_aliases.py), which is why the string
     // match stays in place rather than being replaced by this.
     downloadedAliases = data.aliases || {};
+    ["manga", "books"].forEach((type) => {
+      readingShelves[type] = (data[type] || []).map(_looseTitleKey);
+    });
     // The folder list just changed, so the derived index has to follow it --
     // before any badge or library check can ask about it.
     _buildFolderIndex();
@@ -1954,6 +1985,11 @@ function _rebuildLanguageSelect(foundLangs = null) {
 
 function rebuildLanguageSelectOptions(foundLangs = null) {
   const url = currentSeriesUrl || "";
+  if (currentReading) {
+    languageSelect.innerHTML = currentSeasons
+      .map((s) => `<option value="${esc(s.language)}">${esc(s.language)}</option>`).join("");
+    return;
+  }
   // FilmPalast and MegaKino movies are both German-dub-only (see
   // seerrUpdateLangDropdown() in seerr.js, which treats these two sites the
   // same way -- kept in sync here so the Seerr modal doesn't regress now
@@ -2116,7 +2152,7 @@ function syncLangMultiFromSelect() {
   // offer a mode that cannot do anything. Not tied to dl_audio_track_merge --
   // choosing several languages is itself the instruction to merge them, and
   // the queue worker forces it for exactly those items.
-  const usable = opts.length > 1;
+  const usable = opts.length > 1 && !currentReading;
   langMultiToggle.hidden = !usable;
   if (!usable && langMultiActive) setLangMultiActive(false);
 
@@ -2278,6 +2314,11 @@ if (languageSelect) {
   // dropdown has to move the highlight too -- otherwise the two controls show
   // different answers to the same question.
   languageSelect.addEventListener("change", () => syncLangAvailPills());
+  languageSelect.addEventListener("change", () => {
+    if (!currentReading) return;
+    try { localStorage.setItem(READING_LANG_KEY, languageSelect.value); } catch (e) { /* private mode */ }
+    showReadingLanguage(_seriesLoadSeq);
+  });
 }
 
 /** Move the pill highlight to whatever the language select currently holds. */
@@ -2810,7 +2851,12 @@ function buildSourceSection(sec) {
     // its own opts.skipTmdb branch just below); this brings a module-
     // registered adult source (register_search_source(..., adult=True)) up
     // to the same standard instead of only covering the one built-in.
-    if (!sec.source.adult) {
+    const reading = mfReadingType(sec.source);
+    if (reading) {
+      // The video folders and TMDB would both answer for the anime of that name.
+      if (mfOnReadingShelf(reading, r.title)) _attachDownloadedBadge(card);
+      addSyncBadge(card, r.url);
+    } else if (!sec.source.adult) {
       addDownloadedBadgeMulti(card, [r.series_title, r.title]);
       addSyncBadge(card, r.url);
     }
@@ -2828,11 +2874,11 @@ function buildSourceSection(sec) {
     // Genre/FSK hover info still works, fed from hanime's own tags.
     // Keyed off "is this an adult source", not off the literal id, so a
     // module's 18+ source is treated the same way.
-    if (sec.source.adult) {
+    if (sec.source.adult || reading) {
       const hanimeTags = (r.tags && r.tags.length)
         ? r.tags
         : (r.genre ? r.genre.split(",").map(g => g.trim()).filter(Boolean) : []);
-      renderBrowseHoverCards(card, null, hanimeTags, 18);
+      renderBrowseHoverCards(card, null, hanimeTags, sec.source.adult ? 18 : r.fsk);
       return;
     }
     enrichCardWithTmdb(card, r.title);
@@ -2865,13 +2911,13 @@ function _showPoster(imgEl, posterUrl) {
   const done = () => { if (card) card.classList.add('loaded'); };
   if (!posterUrl) {
     done();
-    imgEl.style.display = 'none';
+    imgEl.style.visibility = 'hidden';  // keeps the card's shape, badges sit on it
     return;
   }
   imgEl.onload = done;
   imgEl.onerror = () => {
     done();
-    imgEl.style.display = 'none';
+    imgEl.style.visibility = 'hidden';
   };
   imgEl.src = proxyImg(posterUrl);
 }
@@ -2951,6 +2997,89 @@ function loadPoster(url, imgEl) {
     // Next task: the card is often still being built, not yet on the page.
     setTimeout(() => _queuePoster(url, imgEl), 0);
   }
+}
+
+// ── Manga and books in the title window (see currentReading) ───────────────
+
+function readingCount(n) {
+  if (currentReading.kind === "manga") return n + " " + (n === 1 ? t("Kapitel", "chapter") : t("Kapitel", "chapters"));
+  return n + " " + (n === 1 ? t("Buch", "book") : t("Bücher", "books"));
+}
+
+/** "Kap. 7.5", or "" for an entry without a number. */
+function readingNumber(ep) {
+  if (!ep.episode_number) return "";
+  return (currentReading.kind === "manga" ? t("Kap. ", "Ch. ") : t("Band ", "Vol. ")) + ep.episode_number;
+}
+
+/** Everything in the title window that only makes sense for videos. */
+function applyReadingMode() {
+  const on = !!currentReading;
+  const manga = on && currentReading.kind === "manga";
+  const hoster = providerSelect && providerSelect.closest(".mf-fld");
+  if (hoster) hoster.style.display = on ? "none" : "";
+  [["episodesHeading", manga ? t("Kapitel", "Chapters") : t("Bücher", "Books")],
+   ["episodeSpinner", t("Wird geladen…", "Loading…")]].forEach(([id, text]) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    if (!el.dataset.video) el.dataset.video = el.textContent;
+    el.textContent = on ? text : el.dataset.video;
+  });
+  const resume = document.getElementById("readingResumeBtn");
+  if (resume) resume.hidden = true;
+}
+
+/** The last chosen language, else the one of the app, else English. */
+function pickReadingLanguage() {
+  let last = "";
+  try { last = localStorage.getItem(READING_LANG_KEY) || ""; } catch (e) { /* private mode */ }
+  const offered = currentSeasons.map((s) => s.language);
+  return [last, window.__LANG === "de" ? "German" : "English", "English"]
+    .find((l) => offered.includes(l)) || offered[0] || "";
+}
+
+function showReadingLanguage(seq) {
+  buildAccordion(currentSeasons.filter((s) => s.language === languageSelect.value), seq);
+}
+
+function readOnline(ep) {
+  const name = [readingNumber(ep), ep.title_en].filter(Boolean).join(" – ");
+  window.openReader(ep.url, "online", [currentSeriesTitle, name].filter(Boolean).join(" – "), ep.url);
+}
+
+/** Marks what this account has read online and offers to go on from there. */
+async function showReadingProgress(episodes, stale) {
+  if (!currentReading.online || !episodes.length) return;
+  const read = {};
+  try {
+    // 200 per request is what the server answers.
+    for (let i = 0; i < episodes.length; i += 200) {
+      const resp = await fetch("/api/reading/bulk", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ books: episodes.slice(i, i + 200).map((ep) => ep.url) }),
+      });
+      Object.assign(read, await resp.json());
+    }
+  } catch (e) { /* the list works without the marks */ }
+  if (stale()) return;
+  seasonAccordion.querySelectorAll(".episode-item input[type=checkbox]").forEach((box) => {
+    const at = read[box.value];
+    if (!at) return;
+    const mark = document.createElement("span");
+    mark.className = "ep-read";
+    mark.textContent = at.finished ? t("gelesen", "read") : Math.round(at.percent) + " %";
+    box.closest(".episode-item").querySelector(".ep-title").after(mark);
+  });
+  let next = 0;
+  episodes.forEach((ep, i) => { if (read[ep.url]) next = read[ep.url].finished ? i + 1 : i; });
+  const resume = document.getElementById("readingResumeBtn");
+  const ep = episodes[next];
+  if (!resume || !ep) return;
+  const verb = Object.keys(read).length ? t("Weiterlesen", "Continue reading") : t("Online lesen", "Read online");
+  resume.textContent = [verb, readingNumber(ep)].filter(Boolean).join(": ");
+  resume.onclick = () => readOnline(ep);
+  resume.hidden = false;
 }
 
 async function openSeries(url) {
@@ -3043,6 +3172,8 @@ async function openSeries(url) {
   }
   statusBar.classList.remove("active");
   availableProviders = null;
+  currentReading = null;
+  applyReadingMode();
   currentSeriesUrl = url;
   currentSeriesTitle = "";
   _updateUpscaleCheckbox(url);
@@ -3060,6 +3191,24 @@ async function openSeries(url) {
     const seriesData = await seriesResp.json();
     const seasonsData = await seasonsResp.json();
     if (_mySeq !== _seriesLoadSeq) return; // a newer series was opened meanwhile — discard this response
+    // Refused by the server's source gate (web/age_gate.py): nothing to show.
+    if (seriesData.code === "source_disabled" || seriesData.code === "age_limited") {
+      closeModal();
+      showToast(seriesData.code === "source_disabled"
+        ? t("Diese Quelle ist ausgeschaltet.", "This source is switched off.")
+        : t("Für dieses Konto nicht freigegeben.", "Not available for this account."));
+      return;
+    }
+    // Neither half came: say why instead of leaving an empty window open.
+    if (seriesData.error && (seasonsData.error || currentReading)) {
+      closeModal();
+      showToast(t("Konnte nicht geladen werden: ", "Could not be loaded: ") + seriesData.error);
+      return;
+    }
+    if (seriesData.reading) {
+      currentReading = { kind: seriesData.reading, online: !!seriesData.online };
+      applyReadingMode();
+    }
     document.getElementById("modal").classList.remove("skeleton");
     document.getElementById("modalPoster").style.opacity = "";
 
@@ -3086,7 +3235,7 @@ async function openSeries(url) {
       _genresEl.appendChild(sp);
     });
     document.getElementById("modalYear").textContent =
-      seriesData.release_year || "";
+      [seriesData.release_year, (seriesData.authors || []).join(", ")].filter(Boolean).join(" · ");
     document.getElementById("modalDesc").textContent =
       seriesData.description || "";
     mfSyncDescClamp();
@@ -3096,12 +3245,22 @@ async function openSeries(url) {
     // CineInfo (TMDB + Crunchyroll/Fernsehserien pills) doesn't apply to
     // hanime — adult content isn't in TMDB's database, so this would just be
     // a wasted lookup (or a wrong match).
-    if (!/hanime\.tv/i.test(url)) {
+    if (!/hanime\.tv/i.test(url) && !currentReading) {
       enrichModalWithTmdb(currentSeriesTitle, seriesData.imdb_id || null, _mySeq);
     }
 
     currentSeasons = seasonsData.seasons || [];
-    buildAccordion(currentSeasons, _mySeq);
+    if (currentReading) {
+      // The source is its own only hoster; the download route wants one named.
+      availableProviders = {};
+      currentSeasons.forEach((s) => { availableProviders[s.language] = [seriesData.provider]; });
+      rebuildLanguageSelect();
+      languageSelect.value = pickReadingLanguage();
+      updateProviderDropdown();
+      showReadingLanguage(_mySeq);
+    } else {
+      buildAccordion(currentSeasons, _mySeq);
+    }
 
     // For FilmPalast movies: populate provider dropdown from movie metadata
     const isMovie = !!seriesData.is_movie;
@@ -3123,13 +3282,14 @@ async function openSeries(url) {
       }
     }
 
-    // Hide auto-sync config for movies (not applicable)
+    // Hide auto-sync config for movies (not applicable) and for MegaKino, whose
+    // series the worker cannot tell from its movies (web/autosync_worker.py)
     if (autoSyncConfigBtn) {
-      autoSyncConfigBtn.style.display = isMovie ? "none" : "";
+      autoSyncConfigBtn.style.display = (isMovie || url.includes("megakino")) ? "none" : "";
     }
     if (downloadAllLangsBtn) {
       // For movies, always hide; for series, defer to langSeparationEnabled setting
-      if (isMovie) {
+      if (isMovie || currentReading) {
         downloadAllLangsBtn.style.display = "none";
       } else {
         downloadAllLangsBtn.style.display = langSeparationEnabled ? "" : "none";
@@ -3178,7 +3338,12 @@ function _episodesStillLoading() {
   return _episodesLoadingSeq !== 0 && _episodesLoadingSeq === _seriesLoadSeq;
 }
 
+// Bumped by every buildAccordion(): switching the language of a manga starts a
+// new list while the previous one may still be loading.
+let _accordionRun = 0;
+
 function buildAccordion(seasons, _seq) {
+  const run = ++_accordionRun;
   seasonAccordion.innerHTML = "";
   episodeSpinner.style.display = "block";
   selectAllCb.checked = false;
@@ -3193,7 +3358,7 @@ function buildAccordion(seasons, _seq) {
 
   // openSeries() may have moved on to a different series while these
   // per-season episode fetches were in flight — see _seriesLoadSeq.
-  const stale = () => _seq !== undefined && _seq !== _seriesLoadSeq;
+  const stale = () => run !== _accordionRun || (_seq !== undefined && _seq !== _seriesLoadSeq);
   _episodesLoadingSeq = _seq !== undefined ? _seq : _seriesLoadSeq;
   window._epLangMap = {};
   const results = [];          // by season index, filled as the answers arrive
@@ -3225,7 +3390,9 @@ function buildAccordion(seasons, _seq) {
       section.className = "season-section";
       section.dataset.seasonIndex = index;
 
-      const label = season.is_single_movie
+      const label = currentReading
+        ? readingCount(episodes.length)
+        : season.is_single_movie
         ? t("Film", "Movie")
         : season.are_movies
           ? `${t("Filme", "Movies")} (${episodes.length} ${t("Episoden", "Episodes")})`
@@ -3242,9 +3409,9 @@ function buildAccordion(seasons, _seq) {
         const allDownloaded =
           episodes.length > 0 && episodes.every((ep) => ep.downloaded);
         const seasonDlIcon = allDownloaded
-          ? t('<span class="season-downloaded" title="Alle Episoden heruntergeladen">&#10003;</span>', '<span class="season-downloaded" title="All episodes downloaded">&#10003;</span>')
+          ? t('<span class="season-downloaded" title="Alles heruntergeladen">&#10003;</span>', '<span class="season-downloaded" title="Everything downloaded">&#10003;</span>')
           : "";
-        header.className = "season-header";
+        header.className = "season-header" + (currentReading ? " expanded" : "");
         header.innerHTML =
           `<div class="season-label"><span class="season-arrow">&#9654;</span> ${esc(label)}${seasonDlIcon}</div>` +
           `<label class="season-all-label" onclick="event.stopPropagation()"><input type="checkbox" class="chb-main" onchange="toggleSeasonAll(this, ${index})"> ${esc(t("Alle", "All"))}</label>`;
@@ -3253,7 +3420,7 @@ function buildAccordion(seasons, _seq) {
 
       // Body
       const body = document.createElement("div");
-      body.className = "season-body" + (isSingleMovie ? " expanded" : "");
+      body.className = "season-body" + (isSingleMovie || currentReading ? " expanded" : "");
       body.id = "seasonBody-" + index;
 
       const langFlagMap = LANG_FLAG_SRC;
@@ -3285,16 +3452,24 @@ function buildAccordion(seasons, _seq) {
           langsHtml = `<span class="ep-langs">${pills}</span>`;
         }
 
-        const epNumHtml = isSingleMovie ? "" : `<span class="ep-num">E${ep.episode_number}</span>`;
+        const number = currentReading ? readingNumber(ep) : `E${ep.episode_number}`;
+        const epNumHtml = isSingleMovie || !number ? "" : `<span class="ep-num">${esc(number)}</span>`;
         // A season arriving after "select all" was ticked joins the selection.
         const cb = `<input type="checkbox" class="chb-main" value="${esc(ep.url)}" data-season="${index}"${isSingleMovie || selectAllCb.checked ? " checked" : ""}>`;
-        const streamBtn = `<button type="button" class="ep-stream-btn" title="${esc(t('Stream starten','Start stream'))}" aria-label="${esc(t('Stream starten','Start stream'))}"><svg viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg></button>`;
-        div.innerHTML = `${cb}${epNumHtml}${dlIcon}<span class="ep-title">${esc(title)}</span>${langsHtml}${streamBtn}`;
+        const openLabel = esc(currentReading ? t("Online lesen", "Read online") : t("Stream starten", "Start stream"));
+        const openIcon = currentReading
+          ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M2 4h6a4 4 0 0 1 4 4v12a3 3 0 0 0-3-3H2zM22 4h-6a4 4 0 0 0-4 4v12a3 3 0 0 1 3-3h7z"/></svg>'
+          : '<svg viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg>';
+        // A book is one file: there is nothing to look at before it is loaded.
+        const streamBtn = currentReading && !currentReading.online ? ""
+          : `<button type="button" class="ep-stream-btn" title="${openLabel}" aria-label="${openLabel}">${openIcon}</button>`;
+        div.innerHTML = `${cb}${epNumHtml}${dlIcon}<span class="ep-title">${esc(title || (number ? "" : currentSeriesTitle))}</span>${langsHtml}${streamBtn}`;
         const _sBtn = div.querySelector(".ep-stream-btn");
         if (_sBtn) {
           _sBtn.addEventListener("click", (e) => {
             e.stopPropagation();
-            streamEpisode(ep.url, title, ep.languages || []);
+            if (currentReading) readOnline(ep);
+            else streamEpisode(ep.url, title, ep.languages || []);
           });
         }
         body.appendChild(div);
@@ -3316,6 +3491,16 @@ function buildAccordion(seasons, _seq) {
   const finish = () => {
     _episodesLoadingSeq = 0;
     episodeSpinner.style.display = "none";
+
+    if (currentReading) {
+      const episodes = results.flatMap((r) => r.episodes);
+      const failed = results.find((r) => r.error);
+      if (failed) showToast(failed.error);
+      renderLangAvailBanner([]);
+      renderLibraryLocations(results);
+      showReadingProgress(episodes, stale);
+      return;
+    }
 
     // Find all languages actually present in the episodes
     const foundLangs = new Set();
@@ -3359,6 +3544,7 @@ function buildAccordion(seasons, _seq) {
           index: i,
           episodes: data.episodes || [],
           locations: data.locations || [],
+          error: data.error || "",
         }))
         .catch(() => ({ index: i, episodes: [], locations: [] }))
         .then((result) => {
@@ -3458,8 +3644,9 @@ function renderLibraryLocations(results) {
     icon +
     '<span class="lib-loc-lead">' + esc(t("Bereits vorhanden in", "Already stored in")) + "</span>" +
     '<span class="lib-loc-name"' + titleAttr + ">" + esc(_locLabel(primary)) + "</span>" +
-    '<span class="lib-loc-count">' + primary.episodes + " " +
-    esc(primary.episodes === 1 ? t("Episode", "episode") : t("Episoden", "episodes")) +
+    '<span class="lib-loc-count">' + esc(currentReading
+      ? readingCount(primary.episodes)
+      : primary.episodes + " " + (primary.episodes === 1 ? t("Episode", "episode") : t("Episoden", "episodes"))) +
     "</span>";
 
   if (others > 0) {
@@ -3931,7 +4118,9 @@ async function startDownload(all) {
   }
   const episodes = all ? getAllEpisodeUrls() : getSelectedEpisodeUrls();
   if (!episodes.length) {
-    showToast(all ? t("Keine Episoden verfügbar.", "No episodes available.") : t("Keine Episoden ausgewählt.", "No episodes selected."));
+    showToast(currentReading
+      ? (all ? t("Nichts zum Herunterladen da.", "Nothing to download.") : t("Nichts ausgewählt.", "Nothing selected."))
+      : (all ? t("Keine Episoden verfügbar.", "No episodes available.") : t("Keine Episoden ausgewählt.", "No episodes selected.")));
     return;
   }
 
@@ -4277,6 +4466,7 @@ function openAutoSyncConfig() {
     currentProvider: providerSelect ? providerSelect.value : null,
     langSepEnabled: langSeparationEnabled,
     languageGroups: languageGroups,
+    reading: currentReading && currentReading.kind,
     existing: _currentSyncJob,
     onSaved: async (res) => {
       if (res && res.removed) {
@@ -5814,7 +6004,8 @@ async function runAniSearch(primaryTitle, tmdbId, type, posterPath, presetLocali
       .filter(function (src) {
         // searchable === false: provider-only module source (URL resolution,
         // no search function). Listed on the Sources tab, never queried here.
-        if (src.searchable === false) return false;
+        // Nor is a manga source: this looks for something to watch.
+        if (src.searchable === false || mfReadingType(src)) return false;
         const on = _sourceIsOn(src, _en);
         return src.adult ? on : (on || !_hide);
       });

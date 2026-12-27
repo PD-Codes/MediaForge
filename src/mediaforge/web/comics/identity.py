@@ -121,9 +121,10 @@ def issue_sort_key(number: str):
     raw = (number or "").strip()
     if not raw:
         return (2, 0.0, "")
-    m = re.match(r"^(\d{1,5}(?:\.\d{1,2})?)$", raw)
+    # "5a" and the double chapter "12-13" follow the number they start with.
+    m = re.match(r"^(\d{1,5}(?:\.\d{1,2})?)([a-z]|-\d{1,5}(?:\.\d{1,2})?)?$", raw.lower())
     if m:
-        return (0, float(m.group(1)), "")
+        return (0, float(m.group(1)), m.group(2) or "")
     m = re.search(r"(\d{1,5}(?:\.\d{1,2})?)\s*$", raw)
     if m:
         return (1, float(m.group(1)), raw.lower())
