@@ -76,3 +76,17 @@ def test_dead_primary_mirror_gets_a_short_connect_timeout(monkeypatch):
     first, last = session.request.call_args_list
     assert first.kwargs["timeout"] == (2.0, 30)
     assert "timeout" not in last.kwargs
+
+
+def test_search_falls_back_to_catalogue_on_typo(monkeypatch):
+    from mediaforge.web import db
+    from mediaforge.web.routes import search as routes
+
+    url = "https://aniworld.to/anime/stream/one-piece"
+    monkeypatch.setattr(db, "load_catalogue", lambda site: [
+        {"title": "One Piece", "url": url}, {"title": "Naruto", "url": url + "-x"}])
+
+    results = routes._fuzzy_catalogue_search
+    assert results("onepice", "aniworld") == [{"title": "One Piece", "url": url}]
+    assert results("onepiece", "aniworld") == [{"title": "One Piece", "url": url}]
+    assert results("xyzabc", "aniworld") == []

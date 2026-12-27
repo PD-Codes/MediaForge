@@ -58,6 +58,7 @@ from flask import render_template
 from flask import request
 from flask import session
 from html import unescape as _html_unescape
+import difflib
 import json
 import os
 import re
@@ -137,6 +138,22 @@ def _cached_series_model(prov, url):
 # three fetches hit the source site at once, and the long-lived threads keep
 # their (thread-local) HTTP connections open between requests.
 _season_count_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="season-count")
+
+
+def _fuzzy_catalogue_search(keyword, site):
+    """Closest titles in the locally stored catalogue, best match first.
+
+    The sites only match exact spelling, so "onepice" and even "onepiece" find
+    nothing there. Local only; empty when the catalogue was never loaded.
+    """
+    from ..db import load_catalogue
+
+    def norm(text):
+        return re.sub(r"\W+", "", text.lower())
+
+    titles = {norm(entry["title"]): entry for entry in load_catalogue(site)}
+    return [{"title": titles[match]["title"], "url": titles[match]["url"]}
+            for match in difflib.get_close_matches(norm(keyword), titles, n=5, cutoff=0.8)]
 
 
 def _cached_season_model(prov, url, series):
@@ -1129,6 +1146,10 @@ def register_search_routes(app):
                 if clean_hyphen and clean_hyphen != keyword:
                     logger.debug("[CineInfo] Fallback Hyphen: Searching for %r", clean_hyphen)
                     results = _get_site_results(clean_hyphen, site)
+
+            # Fallback for typos and missing spaces
+            if not results:
+                results = _fuzzy_catalogue_search(keyword, site)
 
         else:
             # Unknown source id. This used to fall through to
