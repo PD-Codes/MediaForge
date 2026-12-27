@@ -2451,7 +2451,12 @@ def start_web_ui(
 
         if tray_mode and not debug:
             try:
-                import pystray
+                try:
+                    import pystray
+                except Exception as exc:
+                    # Without a display (headless Linux) the import raises Xlib's
+                    # DisplayNameError instead, and the app did not start at all.
+                    raise ImportError(exc) from exc
                 from PIL import Image
                 import platform
                 
@@ -2498,9 +2503,8 @@ def start_web_ui(
                     icon.run()
                 except (KeyboardInterrupt, SystemExit):
                     _graceful_shutdown()
-            except ImportError:
-                import logging
-                logging.getLogger(__name__).warning("pystray or Pillow not installed; tray mode disabled.")
+            except ImportError as exc:
+                logger.warning("Tray mode disabled, starting without it: %s", exc)
                 _run_server()
         else:
             _run_server()

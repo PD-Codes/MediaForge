@@ -37,6 +37,7 @@ import urllib.request
 
 from ..logger import get_logger
 from .db import get_setting
+from .mediascan import jellyfin_headers
 from .queue_worker import _normalize_media_url
 from .queue_worker import _validate_server_url
 
@@ -119,7 +120,7 @@ def _get_json(url, headers=None):
 
 
 def _jf_headers(cfg):
-    return {"X-Emby-Token": cfg["token"]}
+    return jellyfin_headers(cfg["token"])
 
 
 def _plex_url(cfg, path, **params):

@@ -31,20 +31,28 @@
     }
   }
 
+  // Remove the card, and the wrapper along with the last one: an empty wrapper
+  // keeps its bottom margin, which stayed behind as a blank strip above the
+  // search bar.
+  function removeBanner(banner) {
+    banner.remove();
+    if (!container.childElementCount) container.remove();
+  }
+
   const dismissedIds = getDismissed();
   const banners = container.querySelectorAll(".devinfo-warning-banner");
 
   banners.forEach(function (banner) {
     const id = banner.getAttribute("data-devinfo-id");
     if (id != null && dismissedIds.includes(String(id))) {
-      banner.style.display = "none";
+      removeBanner(banner);
       return;
     }
 
     const dismissBtn = banner.querySelector(".devinfo-warning-dismiss");
     if (!dismissBtn) return;
     dismissBtn.addEventListener("click", function () {
-      banner.style.display = "none";
+      removeBanner(banner);
       if (id != null) addDismissed(id);
     });
   });

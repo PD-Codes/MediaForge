@@ -1,7 +1,7 @@
 import re
 from urllib.parse import urljoin
 
-from ...config import GLOBAL_SESSION, SERIENSTREAM_SEASON_PATTERN, logger
+from ...config import GLOBAL_SESSION, SERIENSTREAM_SEASON_PATTERN, logger, serienstream_saved_url
 
 
 class SerienstreamSeason:
@@ -34,6 +34,7 @@ class SerienstreamSeason:
     """
 
     def __init__(self, url, series=None):
+        url = serienstream_saved_url(url)
         if not self.__is_valid_serienstream_season_url(url):
             raise ValueError(f"Invalid Serienstream season URL: {url}")
 

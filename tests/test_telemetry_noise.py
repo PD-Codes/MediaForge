@@ -43,6 +43,89 @@ def test_real_defects_still_reported():
     assert not is_local_storage_error(message="KeyError: 'title'")
 
 
+@pytest.fixture()
+def sent(monkeypatch):
+    """Everything the crash channel would submit, consent given."""
+    from mediaforge.telemetry import events, hooks
+
+    out = []
+    monkeypatch.setattr(hooks, "get_client", lambda: types.SimpleNamespace(submit=out.append))
+    monkeypatch.setattr(events.settings, "is_key_enabled", lambda key: True)
+    return out
+
+
+def _log_like_the_app(exc, text="[X] failed: %s"):
+    """logger.error() inside the except block, through the real handler."""
+    import logging
+
+    from mediaforge.telemetry.hooks import _TelemetryLogHandler
+
+    log = logging.Logger("probe")
+    log.addHandler(_TelemetryLogHandler())
+    try:
+        raise exc
+    except Exception as e:
+        log.error(text, e)
+
+
+# The operator's setup, a mistyped link or a title the site does not have.
+NOT_OURS = [
+    "Jellyfin fetch failed for Series: HTTP Error 401: Unauthorized",
+    "Plex sections fetch failed: HTTP Error 401: Unauthorized",
+    "Jellyfin URL oder API-Key nicht konfiguriert (MediaPlayer-Integration prüfen)",
+    "Plex URL oder Token nicht konfiguriert (MediaPlayer-Integration prüfen)",
+    "Unsupported URL: https://serienstream.to/serie",
+    "Provider 'OneAnime' not available for movie: https://example.org/x",
+    "'VOE' is not available for episode: https://example.org/x",
+    "aniworld.to says this series does not exist (HTTP 404) — the URL may have changed",
+    "database or disk is full",
+    "[WinError 121] Das Zeitlimit für die Semaphore wurde erreicht: 'Z:\\\\Media\\\\Filme'",
+    "Der ausgewählte Custom Path 'Z:\\Filme' ist nicht erreichbar oder kein Verzeichnis.",
+]
+
+
+@pytest.mark.parametrize("text", NOT_OURS)
+def test_what_we_cannot_fix_is_not_reported(sent, text):
+    _log_like_the_app(RuntimeError(text))
+    assert sent == []
+
+
+@pytest.mark.parametrize("text", [
+    # resolve_provider() took the link, our own model did not.
+    "Invalid Serienstream series URL: https://s.to/serie/x/y",
+    # Not a refused key -- our request may be wrong.
+    "Jellyfin fetch failed for Series: HTTP Error 400: Bad Request",
+    "aniworld.to refused the request (HTTP 400)",
+])
+def test_what_may_be_our_fault_is_still_reported(sent, text):
+    _log_like_the_app(RuntimeError(text))
+    assert len(sent) == 1
+
+
+def test_a_harmless_hoster_does_not_hide_the_real_error(sent):
+    _log_like_the_app(
+        AttributeError("'NoneType' object has no attribute 'group'"),
+        "Episode x failed with every provider (OneAnime, VOE) — per-provider errors: "
+        "OneAnime: 'OneAnime' is not available for episode: x; VOE: %s")
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize("error, reported", [
+    ("Provider 'OneAnime' not available for movie: https://example.org/x", False),
+    ("[WinError 121] Das Zeitlimit für die Semaphore wurde erreicht", False),
+    ("VOE: no video source found in page", True),
+    ("ffmpeg: Invalid data found when processing input", True),
+])
+def test_download_errors_follow_the_same_rule(monkeypatch, error, reported):
+    from mediaforge.telemetry import events
+
+    monkeypatch.setattr(events.settings, "is_key_enabled", lambda key: True)
+    keys = [e["data_key"] for e in events.build_download_event(
+        provider="VOE", media_type="movie", title="x", status="failed", error_message=error)]
+    assert "downloads.titles" in keys
+    assert ("downloads.errors" in keys) is reported
+
+
 def test_sto_modal_picks_resolvable_mirror(monkeypatch):
     pytest.importorskip("niquests")
     from mediaforge.playwright import captcha

@@ -58,7 +58,7 @@ _WATCHDOG_JOIN_GRACE = 60
 # the provider for this episode/language at all, or MediaForge has no extractor
 # for it. Both are answered by moving on to the next provider in the chain.
 _PROVIDER_UNAVAILABLE_MARKERS = (
-    "is not available for",          # AniworldEpisode.redirect_url
+    "not available for",             # "'X' is not ..." and MegaKino/Filmo's "Provider 'X' not ..."
     "not found for language",        # SerienstreamEpisode.provider_link (s.to)
     "is not yet implemented",        # extractor missing for this provider
     "no extractor available",

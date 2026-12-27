@@ -34,6 +34,7 @@ from ..mediascan import _mediascan_status
 from ..mediascan import _mediascan_status_lock
 from ..mediascan import _run_mediascan
 from ..mediascan import _trigger_mediaplayer_refresh
+from ..mediascan import jellyfin_headers
 from ..queue_worker import _normalize_media_url
 from ..queue_worker import _validate_server_url
 from flask import jsonify
@@ -563,7 +564,9 @@ def register_integrations_routes(app):
                 url = _normalize_media_url(get_setting("mediaplayer_url", "") or "")
                 if not url:
                     return jsonify({"ok": False, "error": "Server-URL fehlt"})
-                r = _req.Request(f"{url}/System/Info/Public", headers={"X-Emby-Token": key})
+                # Not /System/Info/Public: that one answers without checking the
+                # key, so a wrong one still tested as "ok".
+                r = _req.Request(f"{url}/System/Info", headers=jellyfin_headers(key))
                 with _req.urlopen(r, timeout=8) as resp:
                     info = json.loads(resp.read())
                 _report_integration_used("flag.integrations.mediaplayer")
@@ -605,7 +608,7 @@ def register_integrations_routes(app):
                     return jsonify({"scanning": False, "error": "Keine URL"})
                 r = _req.Request(
                     f"{url}/ScheduledTasks",
-                    headers={"X-Emby-Token": key, "Accept": "application/json"},
+                    headers={**jellyfin_headers(key), "Accept": "application/json"},
                 )
                 with _req.urlopen(r, timeout=8) as resp:
                     tasks = json.loads(resp.read())

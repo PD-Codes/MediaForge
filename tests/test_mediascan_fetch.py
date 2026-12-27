@@ -16,8 +16,12 @@ def _resp(payload):
 def test_jellyfin_is_paged(monkeypatch):
     seen = []
 
-    def fake(url, timeout=0):
+    def fake(req, timeout=0):
+        url = req.full_url
         seen.append(url)
+        # Jellyfin 12 refuses ?api_key= and X-Emby-Token with 401.
+        assert "api_key" not in url
+        assert req.get_header("Authorization") == 'MediaBrowser Token="k"'
         start = int(url.split("StartIndex=")[1].split("&")[0])
         total = 1500 if "Series" in url else 0
         n = min(1000, max(0, total - start))

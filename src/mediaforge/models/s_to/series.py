@@ -1,7 +1,7 @@
 import re
 from urllib.parse import urljoin
 
-from ...config import GLOBAL_SESSION, SERIENSTREAM_SERIES_PATTERN, logger
+from ...config import GLOBAL_SESSION, SERIENSTREAM_SERIES_PATTERN, logger, serienstream_saved_url
 from ..common.page_cache import fetch_page
 from ..common import clean_title
 
@@ -46,6 +46,7 @@ class SerienstreamSeries:
     """
 
     def __init__(self, url: str):
+        url = serienstream_saved_url(url)
         if not self.__is_valid_serienstream_series_url(url):
             raise ValueError(f"Invalid Serienstream series URL: {url}")
 

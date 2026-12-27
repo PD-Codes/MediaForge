@@ -287,6 +287,10 @@
   </div>
   {% endfor %}
 </div>
+{# Loaded here and not in the scripts block at the end of the page: a banner
+   that was already dismissed has to be gone before the first paint, otherwise
+   it flashes on every visit and makes the search bar jump. #}
+<script src="{{ url_for('static', filename='devinfo_banner.js') }}"></script>
 {% endif %}
 
 {# ── "Important" modal ─────────────────────────────────────────────────
@@ -1262,7 +1266,6 @@
 <script src="{{ url_for('static', filename='home_foryou.js') }}"></script>{% endif %}
 {{ startpage.start_page_i18n() }}
 <script src="{{ url_for('static', filename='start_page.js') }}"></script>
-<script src="{{ url_for('static', filename='devinfo_banner.js') }}"></script>
 {% if devinfo_importants %}<script src="{{ url_for('static', filename='devinfo_important.js') }}"></script>{% endif %}
 {% if show_new_home_promo %}
 <script>

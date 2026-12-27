@@ -9,6 +9,7 @@ from ...config import (
     NAMING_TEMPLATE,
     SERIENSTREAM_EPISODE_PATTERN,
     logger,
+    serienstream_saved_url,
 )
 from ..common.page_cache import fetch_page
 from ...extractors import provider_functions
@@ -144,6 +145,7 @@ class SerienstreamEpisode:
         selected_language=None,
         selected_provider=None,
     ):
+        url = serienstream_saved_url(url)
         if not self.__is_valid_serienstream_episode_url(url):
             raise ValueError(f"Invalid Serienstream episode URL: {url}")
 

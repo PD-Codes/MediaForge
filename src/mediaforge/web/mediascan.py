@@ -24,6 +24,7 @@ credentials. See telemetry/registry.py.
 """
 
 import threading
+from urllib.parse import quote
 
 from ..logger import get_logger
 from ..telemetry import client as telemetry_client
@@ -43,6 +44,15 @@ def _normalize_media_url(raw: str) -> str:
     # top-level import here would create a circular import.
     from .queue_worker import _normalize_media_url as _impl
     return _impl(raw)
+
+
+def jellyfin_headers(token: str) -> dict:
+    """The auth header for every Jellyfin request.
+
+    Jellyfin 12 answers the older ways (X-Emby-Token, ?api_key=) with 401, on
+    upgraded servers too. This one works on 10.x and 12.x.
+    """
+    return {"Authorization": 'MediaBrowser Token="%s"' % quote(token.strip(), safe="")}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -112,10 +122,9 @@ def _mediascan_fetch_jellyfin(jf_url: str, jf_key: str) -> list:
                 f"&fields=ProviderIds,Name"
                 f"&StartIndex={start}"
                 f"&Limit={page}"
-                f"&api_key={jf_key}"
             )
             try:
-                with _req.urlopen(url, timeout=30) as r:
+                with _req.urlopen(_req.Request(url, headers=jellyfin_headers(jf_key)), timeout=30) as r:
                     data = _json.loads(r.read())
             except Exception as exc:
                 logger.warning("[MediaScan] Jellyfin fetch failed for %s: %s", item_type, exc)
@@ -575,10 +584,7 @@ def _trigger_mediaplayer_refresh(title: str | None = None, selected_path: str | 
                 f"{url}/Library/Refresh",
                 data=b"",
                 method="POST",
-                headers={
-                    "X-Emby-Token": key,
-                    "Content-Type": "application/json",
-                },
+                headers={**jellyfin_headers(key), "Content-Type": "application/json"},
             )
             _urllib_req.urlopen(req, timeout=10)
             logger.info("Jellyfin library refresh triggered")

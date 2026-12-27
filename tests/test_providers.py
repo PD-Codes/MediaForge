@@ -307,6 +307,31 @@ def _providers(plan):
     return list(dict.fromkeys(name for name, _attempt, _total in plan))
 
 
+@pytest.mark.parametrize("message", [
+    "'VOE' is not available for episode: https://example.org/x",
+    "Provider 'OneAnime' not available for movie: https://example.org/x",
+    "Provider 'OneAnime' not available for episode: https://example.org/x",
+])
+def test_a_hoster_without_the_title_is_skipped_not_retried(message):
+    """MegaKino and Filmo word it without "is". Unrecognized, the hoster was
+    retried and its message replaced the real error of the picked one."""
+    from mediaforge.web.queue_worker import _is_provider_unavailable_error
+
+    assert _is_provider_unavailable_error(ValueError(message))
+
+
+@pytest.mark.parametrize("tail, kind", [
+    ("", "series_cls"), ("/staffel-1", "season_cls"), ("/staffel-1/episode-2", "episode_cls"),
+])
+def test_old_s_to_links_still_open(tail, kind):
+    """resolve_provider() accepts /serie/stream/<slug>, so the models must too."""
+    from mediaforge.providers import resolve_provider
+
+    old = "https://s.to/serie/stream/dark" + tail
+    model = getattr(resolve_provider(old), kind)(url=old)
+    assert model.url == "https://s.to/serie/dark" + tail
+
+
 @pytest.mark.parametrize("provider", ["Direct", "hanime"])
 def test_single_source_providers_get_no_fallback_chain(build_plan, provider, app):
     """A source that serves its own stream has no other hoster to fall back to.

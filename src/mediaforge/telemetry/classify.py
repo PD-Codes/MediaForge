@@ -24,10 +24,10 @@ event builders can both use it without an import cycle:
 
   3. ``is_local_storage_error()`` -- did the LOCAL machine refuse the write?
      A media/download folder mounted read-only or owned by another uid
-     (permission denied), or a full disk / exceeded quota. Both are the
-     operator's environment, not a defect in this app, and both repeat on
-     every single item of a queue run -- one wrong mount produced hundreds of
-     identical crash reports.
+     (permission denied), a full disk / exceeded quota, a network share that
+     went away. All of it is the operator's environment, not a defect in this
+     app, and it repeats on every single item of a queue run -- one wrong
+     mount produced hundreds of identical crash reports.
 
 All functions are deliberately generous in what they match: a false
 positive here means one report is not sent (harmless), a false negative
@@ -390,6 +390,15 @@ _STORAGE_MESSAGE_PATTERNS = (
     # folder, or SQLite unable to lock its file. Also the operator's setup.
     re.compile(r"resource temporarily unavailable", re.IGNORECASE),
     re.compile(r"database is locked", re.IGNORECASE),
+    # SQLite's own wording for a full volume.
+    re.compile(r"database or disk is full", re.IGNORECASE),
+    # Windows: the share or drive behind the path is gone. Bad network path,
+    # unexpected network error, name deleted, bad network name, semaphore
+    # timeout, network unreachable.
+    re.compile(r"\[WinError (53|59|64|67|121|1231)\]"),
+    # Our own checks (queue_worker.py): the custom path's folder or drive is
+    # missing, or the path was deleted in the settings.
+    re.compile(r"Custom Path .*(ist nicht erreichbar|existiert nicht mehr)"),
 )
 
 
@@ -462,6 +471,21 @@ _NOT_A_DEFECT_PATTERNS = _CORRUPT_SOURCE_PATTERNS + (
     # Server socket closed while serve_forever() was still polling: Windows'
     # wording for the user closing the console / stopping the dev server.
     re.compile(r"\[WinError 10038\]"),
+    # The user's Jellyfin/Plex is not set up here, or refuses the stored key.
+    # Only 401/403: any other status may well be our own request.
+    re.compile(r"\b(Jellyfin|Plex) URL oder \S+ nicht konfiguriert"),
+    re.compile(r"\b(Jellyfin|Plex)\b.{0,40} fetch failed.*HTTP Error 40[13]\b"),
+    # AniWorld itself answered: no such series, down, or too many requests.
+    re.compile(r"aniworld\.to (says this series does not exist|is down or in maintenance|"
+               r"is rate-limiting us)"),
+    # A link that belongs to no source, and a title the site has no stream for.
+    # Anchored to the exception's own text: the queue's "failed with every
+    # provider" line quotes every hoster's error, and a harmless one in that
+    # list must not hide the real one next to it.
+    re.compile(r"^Unsupported URL: "),
+    re.compile(r"^(Provider )?'[^']+' (is )?not available for "),
+    # NOT here on purpose: "Invalid <site> ... URL". resolve_provider() has
+    # accepted the link by then, so our own patterns contradict each other.
 )
 
 
@@ -476,7 +500,8 @@ def is_corrupt_source_stream(message) -> bool:
 
 def is_not_a_defect(exc_type=None, exc_value=None, message=None) -> bool:
     """True for failures that are known to be someone else's problem: a damaged
-    source stream, a TMDB 404, a socket closed during shutdown.
+    source stream, a TMDB 404, a socket closed during shutdown, a link no source
+    knows, a media server that refuses the stored key.
 
     Same calling convention as is_local_storage_error(); matched on the text
     only, so it also works on a wrapped RuntimeError that quotes ffmpeg's stderr.

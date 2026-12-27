@@ -1309,6 +1309,22 @@ SERIENSTREAM_EPISODE_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# "stream/staffel-1" would be a show whose own slug is "stream", not an old link.
+_SERIENSTREAM_OLD_LINK = re.compile(
+    r"^(https?://(?:www\.)?(?:serienstream|s)\.to/serie/)stream/(?!staffel-\d)(?=[^/])",
+    re.IGNORECASE,
+)
+
+
+def serienstream_saved_url(url):
+    """An old s.to link (/serie/stream/<slug>/...) in today's form (/serie/<slug>/...).
+
+    Saved favorites and Auto-Sync jobs still carry the old form.
+    providers.normalize_url() accepts it, so the models have to as well.
+    """
+    return _SERIENSTREAM_OLD_LINK.sub(r"\1", url or "")
+
+
 # -----------------------------
 # MegaKino (megakino.to)
 # -----------------------------

@@ -21,8 +21,8 @@ the sanitizing/guard logic.
 from datetime import datetime, timezone
 
 from . import settings
-from .classify import (is_cancel_exception_name, is_cancel_status, is_local_storage_error,
-                       is_not_a_defect, is_user_cancellation)
+from .classify import (is_cancel_exception_name, is_cancel_status, is_corrupt_source_stream,
+                       is_local_storage_error, is_not_a_defect, is_user_cancellation)
 from .registry import consent_key_for, source_flag_key
 from .sanitize import (clean_url, collapse_paths_in_text, is_adult_provider,
                         mentions_adult_provider, redact_secrets, redact_urls_in_text,
@@ -506,7 +506,12 @@ def build_download_event(*, provider, media_type, title, season=None, episode=No
         if site:
             payload["source"] = site
         out.append(_event("downloads.titles", payload))
-    if error_message and settings.is_key_enabled("downloads.errors"):
+    # Nothing a report could help fix: a full or unreachable disk, a title the
+    # site has no stream for. A damaged stream stays in: many of those from one
+    # hoster point at its extractor.
+    unfixable = is_local_storage_error(message=error_message) or (
+        is_not_a_defect(message=error_message) and not is_corrupt_source_stream(error_message))
+    if error_message and not unfixable and settings.is_key_enabled("downloads.errors"):
         payload = {
             "provider": provider, "media_type": media_type, "title": title,
             "season": season, "episode": episode, "status": status,
