@@ -29,7 +29,9 @@ class _Site:
         self.down = False
 
     def get(self, url, **kwargs):
-        self.fetched.append(url)
+        # Workers left over from other tests may fetch their own series here.
+        if url.startswith(BASE):
+            self.fetched.append(url)
         if self.down:
             raise ConnectionError("down")
         from types import SimpleNamespace
