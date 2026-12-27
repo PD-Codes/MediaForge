@@ -1331,7 +1331,7 @@
     try {
       const [seriesResp, seasonsResp] = await Promise.all([
         fetch("/api/series?url=" + encodeURIComponent(url)),
-        fetch("/api/seasons?url=" + encodeURIComponent(url)),
+        fetch("/api/seasons?counts=0&url=" + encodeURIComponent(url)),
       ]);
       if (modalUrl !== url) return;      // a different one was opened meanwhile
       const series = await seriesResp.json();

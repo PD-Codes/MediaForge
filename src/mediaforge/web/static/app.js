@@ -3055,7 +3055,7 @@ async function openSeries(url) {
   try {
     const [seriesResp, seasonsResp] = await Promise.all([
       fetch("/api/series?url=" + encodeURIComponent(url)),
-      fetch("/api/seasons?url=" + encodeURIComponent(url)),
+      fetch("/api/seasons?counts=0&url=" + encodeURIComponent(url)),
     ]);
     const seriesData = await seriesResp.json();
     const seasonsData = await seasonsResp.json();

@@ -143,7 +143,7 @@
   async function episodes(item, hit, ctx) {
     const missing = item.missing_slots || item.missing || [];
     const ignored = item.ignored_slots || [];
-    const data = await request("/api/seasons?url=" + encodeURIComponent(hit.url), ctx);
+    const data = await request("/api/seasons?counts=0&url=" + encodeURIComponent(hit.url), ctx);
     const seasons = (data.seasons || []).filter(function (season) {
       return !season.are_movies && missing.some(function (slot) {
         return slot === "S" + season.season_number || slot.startsWith("S" + season.season_number + "E");

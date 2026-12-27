@@ -32,3 +32,32 @@ def test_season_zero_uses_saved_film_url_and_new_player_link(monkeypatch):
         VOE</button>""")
     episode = AniworldEpisode(url=film.url, selected_language="English Sub", selected_provider="VOE")
     assert episode.redirect_url == SITE + "/r?t=fake&t2=1"
+
+
+def test_seasons_route_only_fetches_season_pages_for_counts(as_user, monkeypatch):
+    from mediaforge.web.routes import search as routes
+
+    fetched = []
+
+    class Season:
+        def __init__(self, number):
+            self.season_number = number
+            self.url = f"https://aniworld.to/anime/stream/test/staffel-{number}"
+
+        @property
+        def episode_count(self):
+            fetched.append(self.season_number)
+            return self.season_number * 10
+
+    series = SimpleNamespace(seasons=[Season(n) for n in range(1, 6)])
+    monkeypatch.setattr(routes, "_cached_series_model", lambda prov, url: series)
+
+    def counts(**query):
+        query["url"] = "https://aniworld.to/anime/stream/test"
+        resp = as_user("user").get("/api/seasons", query_string=query)
+        return [s["episode_count"] for s in resp.get_json()["seasons"]]
+
+    assert counts(counts=0) == [None] * 5
+    assert fetched == []
+    assert counts() == [10, 20, 30, 40, 50]
+    assert sorted(fetched) == [1, 2, 3, 4, 5]
