@@ -61,3 +61,18 @@ def test_seasons_route_only_fetches_season_pages_for_counts(as_user, monkeypatch
     assert fetched == []
     assert counts() == [10, 20, 30, 40, 50]
     assert sorted(fetched) == [1, 2, 3, 4, 5]
+
+
+def test_dead_primary_mirror_gets_a_short_connect_timeout(monkeypatch):
+    from mediaforge import mirrors
+
+    monkeypatch.setattr(mirrors, "_active", {})
+    monkeypatch.setattr(mirrors, "get_mirrors", lambda site=None: ["aniworld.to", "aniworld.cc"])
+    session = Mock(timeout=(10, 30))
+    session.request.side_effect = [ConnectionError("dead"), Mock(status_code=200)]
+
+    mirrors.request_with_failover(session, "GET", "https://aniworld.to/x")
+
+    first, last = session.request.call_args_list
+    assert first.kwargs["timeout"] == (2.0, 30)
+    assert "timeout" not in last.kwargs
