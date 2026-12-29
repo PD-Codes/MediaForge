@@ -18,6 +18,7 @@ class _Site:
 
     def __init__(self):
         self.calls = []
+        self.fed = []           # the languages chosen when the home page asked
         self.details = {"title": "Sea of Salt: Origins", "poster_url": "https://manga.example/p.jpg",
                         "description": "A \x0blighthouse & the sea.", "genres": ["Drama"], "year": 2021,
                         "authors": ["Mara Winter"], "languages": ["en", "de"], "rtl": True}
@@ -78,8 +79,9 @@ def site(app, monkeypatch, tmp_path):
         search=lambda word: [{"title": "Sea of Salt: Origins", "url": TITLE_URL, "poster_url": ""}],
         details=lambda url: site.details,
         chapters=lambda url, language: site.chapters[language],
-        pages=lambda chapter: site.pages[chapter["id"]],
-        feed={"new": lambda: [{"title": "Sea of Salt: Origins", "url": TITLE_URL}]},
+        pages=lambda chapter: site.pages[chapter["id"]], languages=("de", "en", "fr"),
+        feed={"new": lambda: site.fed.append(reading_sources.shown_languages("fakemanga")) or [
+            {"title": "Sea of Salt: Origins", "url": TITLE_URL}]},
         headers={"Referer": "https://manga.example/"})
     reading_sources.register_reading_source(
         "fakebooks", "fakebooks", "FakeBooks", kind="book", url_pattern=r"https://books\.example/book/\d+",
@@ -93,6 +95,15 @@ def site(app, monkeypatch, tmp_path):
     for path in db.get_custom_paths():
         if path["name"] in ("Manga", "eBooks"):
             db.remove_custom_path(path["id"])
+
+
+def _forget_rows():
+    """The rows of the start page that earlier tests left in the cache."""
+    from mediaforge.web import db
+    from mediaforge.web.routes import browse
+    browse._browse_cache.clear()
+    with db.get_db() as conn:
+        conn.execute("DELETE FROM browse_cache")
 
 
 def _chapter_urls(client, language="en"):
@@ -168,6 +179,43 @@ def test_title_window_answers(site, as_user):
     reading_sources._memo.clear()
     failed = client.get("/api/series?url=" + quote(TITLE_URL))
     assert failed.status_code == 502 and "FakeManga" in failed.get_json()["error"]
+
+
+def test_only_the_chosen_languages_are_shown(site, as_user):
+    from mediaforge import reading_sources
+    from mediaforge.web import db
+    client = as_user("admin")
+
+    def choose(*codes):
+        return client.put("/api/settings", json={"source_languages_fakemanga": list(codes)}).status_code
+
+    def shown():
+        answer = client.get("/api/seasons?url=" + quote(TITLE_URL)).get_json()
+        return [(s["season_number"], s["language"]) for s in answer["seasons"]], answer["other_languages"]
+
+    def rows():
+        return [i["title"] for i in client.get("/api/home-feed").get_json()["rows"]["manga"]]
+    everything = [(1, "English"), (2, "German")]
+    _forget_rows()
+    try:
+        assert shown() == (everything, []) and rows()
+        assert choose("de") == 200
+        # The number stays: it is part of what the queue and Auto-Sync know.
+        assert shown() == ([(2, "German")], [])
+        assert reading_sources.shown_languages("fakemanga") == ["de"], "what a module asks"
+        assert reading_sources.ReadingTitle(TITLE_URL).languages == ["en", "de"], "Auto-Sync sees all"
+        entry = client.get("/api/settings").get_json()["sources"]["languages"]["fakemanga"]
+        assert entry["shown"] == ["de"] and [o["code"] for o in entry["offered"]] == ["de", "en", "fr"]
+        # The rows of the start page are kept per choice.
+        assert rows() and rows() and site.fed == [[], ["de"]]
+        assert choose("fr") == 200 and shown() == ([], ["English", "German"])
+        assert rows() and site.fed == [[], ["de"], ["fr"]]
+        assert choose("xx") == 400 and reading_sources.shown_languages("fakemanga") == ["fr"]
+        assert choose() == 200 and shown() == (everything, [])
+        assert as_user("user").put("/api/settings", json={"source_languages_fakemanga": []}).status_code == 403
+    finally:
+        db.delete_setting("source_languages_fakemanga")
+        _forget_rows()
 
 
 def test_chapter_download_ends_up_on_the_manga_shelf(site, as_user, monkeypatch, tmp_path):
@@ -295,6 +343,52 @@ def test_a_series_goes_on_where_it_is(site, app, tmp_path):
     finally:
         for cp_id in ids:
             db.remove_custom_path(cp_id)
+
+
+@pytest.mark.parametrize("folders, there, expected", [
+    # A folder for manga in a comic location takes the new ones.
+    ({"Manga": "manga"}, ["Manga/Naruto", "Batman"], "Manga"),
+    # A single series that was given to manga does not.
+    ({"Naruto": "manga"}, ["Naruto/Vol 1", "Naruto/Vol 2"], None),
+    # What is there already goes on, wherever that is.
+    ({"Manga": "manga", "Sea of Salt Origins": "manga"}, ["Manga/Naruto", "Sea of Salt Origins"], "."),
+    # The anime of the same name is not the manga.
+    ({"Manga": "manga", "Sea of Salt Origins": "video"}, ["Manga", "Sea of Salt Origins"], "Manga"),
+])
+def test_a_download_goes_into_the_folder_for_manga(site, app, tmp_path, folders, there, expected):
+    from mediaforge.web import db
+    from mediaforge.web.reading_library import target_folder, target_location
+    root = tmp_path / "Media"
+    for name in there:
+        (root / name).mkdir(parents=True)
+    cp_id = db.add_custom_path("Media", str(root), media_kinds="comic", folder_kinds=json.dumps(folders))
+    try:
+        with app.app_context():
+            location = target_location("manga", "Sea of Salt: Origins")
+            assert (location == cp_id) is (expected is not None)
+            if expected:
+                assert target_folder("manga", "Sea of Salt: Origins", location, root) == root / expected
+            # Picked by hand: the location itself if nothing in it is for manga.
+            assert target_folder("manga", "Sea of Salt: Origins", cp_id, root) == root / (expected or "")
+    finally:
+        db.remove_custom_path(cp_id)
+
+
+def test_chapters_in_a_folder_for_manga_are_found_and_added(site, as_user, monkeypatch, tmp_path):
+    from mediaforge.web import db
+    root = tmp_path / "Media"
+    (root / "Manga").mkdir(parents=True)
+    cp_id = db.add_custom_path("Media", str(root), media_kinds="comic", folder_kinds='{"Manga": "manga"}')
+    client = as_user("user")
+    try:
+        paths = client.get("/api/custom-paths?url=" + quote(TITLE_URL)).get_json()["paths"]
+        assert [p["id"] for p in paths] == [cp_id]
+        row = _download(client, monkeypatch, [_chapter_urls(client)["1"]["url"]])
+        assert row["status"] == "completed", row["errors"]
+        assert list((root / "Manga").glob("*/*.cbz")) and not (tmp_path / "Manga").exists()
+        assert _chapter_urls(client)["1"]["downloaded"]
+    finally:
+        db.remove_custom_path(cp_id)
 
 
 def test_job_of_a_removed_module_fails_once(site, as_user, monkeypatch):

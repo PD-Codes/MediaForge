@@ -175,6 +175,11 @@ class LibraryWatcher:
                 path_key = "default" if cp_id is None else str(cp_id)
                 bp = Path(base_path)
                 if not bp.is_dir():
+                    if cp_id is not None:
+                        # A share that is not mounted. An empty folder in its
+                        # place would be read as an empty library.
+                        logger.warning("Library watcher: %s is not reachable, skipping", bp)
+                        continue
                     # Create directory so watchdog can watch it (downloads haven't started yet)
                     try:
                         bp.mkdir(parents=True, exist_ok=True)

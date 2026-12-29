@@ -1,6 +1,6 @@
 """Where the chapters and books of a reading source live on disk.
 
-``reading_sources.py`` knows the site; this knows the library: which locations
+``reading_sources.py`` knows the site; this knows the library: which folders
 hold manga or books, what is already there, and where a download goes when
 nobody picked a folder.
 """
@@ -10,6 +10,7 @@ from pathlib import Path
 from ..logger import get_logger
 from ..reading_sources import existing_folder, files_in
 from .db import add_custom_path, get_custom_paths, update_custom_path
+from .library_folders import FolderKinds, holds_one_title
 from .media_kinds import KIND_BOOK, KIND_COMIC, KIND_MANGA, parse_kinds
 
 logger = get_logger(__name__)
@@ -18,29 +19,50 @@ logger = get_logger(__name__)
 # exists. The name is also the location's label in the settings.
 _DEFAULT_FOLDERS = {KIND_MANGA: "Manga", KIND_BOOK: "eBooks"}
 
-# Locations in which a chapter counts as "already there". Manga files were kept
-# in comic locations before manga had a library of its own.
+# Kinds of the folders in which a chapter counts as "already there". Manga files
+# were kept with the comics before manga had a library of its own.
 _HOME_OF = {KIND_MANGA: (KIND_MANGA, KIND_COMIC), KIND_BOOK: (KIND_BOOK,)}
 
 
-def holds_kind(media_kinds, kind) -> bool:
-    """Whether a location with these media kinds may hold *kind*."""
-    return bool(set(parse_kinds(media_kinds)) & set(_HOME_OF[kind]))
+def _locations() -> list:
+    """[(custom path id or None, label, FolderKinds)] of every location."""
+    from .routes.library import _lib_build_scan_targets, _lib_path_key, lib_folder_kinds
+    kinds = lib_folder_kinds()
+    return [(cp_id, "" if cp_id is None else label, kinds[_lib_path_key(cp_id)])
+            for label, cp_id, _base in _lib_build_scan_targets()]
+
+
+def _places(kinds, kind) -> list:
+    """The folders of one location (a FolderKinds) in which a title of *kind*
+    may have its folder: a folder given to it holds titles or is one itself."""
+    given = kinds.given(_HOME_OF[kind])
+    own = [] if set(kinds.own).isdisjoint(_HOME_OF[kind]) else [kinds.base]
+    return list(dict.fromkeys(own + given + [folder.parent for folder in given]))
+
+
+def _folder_of(name, kinds, kind):
+    """The folder of the title *name* in one location, or None."""
+    for place in _places(kinds, kind):
+        folder = existing_folder(place, name)
+        if folder is not None and not set(kinds.of(folder)).isdisjoint(_HOME_OF[kind]):
+            return folder
+    return None
+
+
+def _shelf_in(kinds, kind):
+    """The folder of one location that takes new titles of *kind*, or None."""
+    shelf = next((folder for folder in kinds.given((kind,)) if not holds_one_title(folder, kind)), None)
+    return shelf or (kinds.base if kind in kinds.own else None)
 
 
 def locations(kind) -> list:
-    """[(custom path id or None, label, folder, kinds)] of every location that
+    """[(custom path id or None, label, FolderKinds)] of every location that
     may hold *kind*, the default folder included even while it is no location."""
-    from .routes.library import _lib_build_scan_targets, _lib_kinds_map, _lib_path_key, _lib_resolve_base
-    kinds_of = _lib_kinds_map()
-    found = []
-    for label, cp_id, base in _lib_build_scan_targets():
-        kinds = kinds_of.get(_lib_path_key(cp_id)) or ()
-        if holds_kind(kinds, kind):
-            found.append((cp_id, "" if cp_id is None else label, Path(base), kinds))
+    found = [place for place in _locations() if _places(place[2], kind)]
+    from .routes.library import _lib_resolve_base
     fallback = Path(_lib_resolve_base()) / _DEFAULT_FOLDERS[kind]
-    if all(base != fallback for _id, _label, base, _kinds in found):
-        found.append((None, _DEFAULT_FOLDERS[kind], fallback, ()))
+    if all(fallback not in _places(kinds, kind) for _id, _label, kinds in found):
+        found.append((None, _DEFAULT_FOLDERS[kind], FolderKinds(fallback, (kind,))))
     return found
 
 
@@ -49,30 +71,43 @@ def find_files(title, also=None) -> dict:
     on disk of a :class:`~mediaforge.reading_sources.ReadingTitle`. The tuple is
     what routes/search.py's ``_build_locations`` takes. *also*: the id of a
     custom path to look in although it is no location for this kind."""
-    from .routes.library import _lib_build_scan_targets
-    name, found, places = title.folder_title, {}, locations(title.source.kind)
+    name, kind, found = title.folder_title, title.source.kind, {}
+    places = locations(kind)
     if also and all(cp_id != also for cp_id, *_ in places):
-        places += [(cp_id, label, Path(base), ()) for label, cp_id, base in _lib_build_scan_targets()
-                   if cp_id == also]
-    for cp_id, label, base, _kinds in places:
-        folder = existing_folder(base, name) if name else base
-        if folder is not None:
-            for key in files_in(folder, title):
-                found.setdefault(key, (folder, base, cp_id, label))
+        places += [(cp_id, label, FolderKinds(kinds.base, (kind,)))
+                   for cp_id, label, kinds in _locations() if cp_id == also]
+    for cp_id, label, kinds in places:
+        folders = [_folder_of(name, kinds, kind)] if name else [
+            folder for folder in _places(kinds, kind) if kind in kinds.of(folder)]
+        for folder in folders:
+            for key in files_in(folder, title) if folder else ():
+                found.setdefault(key, (folder, kinds.base, cp_id, label))
     return found
 
 
 def target_location(kind, title) -> "int | None":
     """The location a download goes to when the user picked none: where the
-    title already is, else the first one for this kind, else a new one.
+    title already is, else the first one that takes this kind, else a new one.
     None means the default download folder itself."""
-    places = locations(kind)
-    for cp_id, _label, base, kinds in places:
-        # The default folder is among them too, but only counts if it is one.
-        if kind == KIND_MANGA and kinds and existing_folder(base, title) is not None:
+    places = _locations()
+    for cp_id, _label, kinds in places:
+        if kind == KIND_MANGA and _folder_of(title, kinds, kind) is not None:
             return cp_id
-    own = [cp_id for cp_id, _label, _base, kinds in places if kind in kinds]
-    return own[0] if own else _create_location(kind)
+    for takes in (lambda kinds: kind in kinds.own, lambda kinds: _shelf_in(kinds, kind)):
+        for cp_id, _label, kinds in places:
+            if takes(kinds):
+                return cp_id
+    return _create_location(kind)
+
+
+def target_folder(kind, title, location, base) -> Path:
+    """The folder in a location (its custom path id or None, and its path) in
+    which the download finds or creates the folder of *title*."""
+    kinds = next((kinds for cp_id, _label, kinds in _locations() if cp_id == location), None)
+    if kinds is None:
+        return Path(base)
+    folder = _folder_of(title, kinds, kind) if title else None
+    return folder.parent if folder else _shelf_in(kinds, kind) or Path(base)
 
 
 def _create_location(kind) -> int:

@@ -26,6 +26,7 @@ import os
 from pathlib import Path
 
 from ...logger import get_logger
+from ..media_kinds import KIND_BOOK
 from ..media_types import (
     BOOK_ALL_EXTS,
     BOOK_CONVERTIBLE_EXTS,
@@ -80,7 +81,7 @@ def _is_book_file(name: str) -> bool:
     return os.path.splitext(lowered)[1] in BOOK_ALL_EXTS
 
 
-def _walk_book_files(base: Path):
+def _walk_book_files(base: Path, folders=None):
     """Yield ``(Path, os.stat_result)`` for every book file under ``base``.
 
     Hand-rolled on ``os.scandir`` rather than ``Path.rglob`` because the stat
@@ -101,13 +102,15 @@ def _walk_book_files(base: Path):
             entries = list(os.scandir(current))
         except (OSError, ValueError):
             continue
+        wanted = folders is None or KIND_BOOK in folders.of(current)
         for entry in entries:
             try:
                 if entry.is_dir(follow_symlinks=False):
                     if entry.name.lower() in _SKIP_DIRS or entry.name.startswith("."):
                         continue
-                    stack.append(Path(entry.path))
-                elif entry.is_file(follow_symlinks=False) and _is_book_file(entry.name):
+                    if folders is None or folders.reaches(entry.path, (KIND_BOOK,)):
+                        stack.append(Path(entry.path))
+                elif wanted and entry.is_file(follow_symlinks=False) and _is_book_file(entry.name):
                     count += 1
                     if count > _MAX_BOOK_FILES:
                         logger.warning(
@@ -313,8 +316,9 @@ def _build_book(bucket: list, cover_by_folder: dict, catalogue: dict) -> dict:
     }
 
 
-def scan_books(base) -> list:
-    """Scan one library location for books.
+def scan_books(base, folders=None) -> list:
+    """Scan one library location for books. *folders*
+    (library_folders.FolderKinds) says which folders hold any.
 
     Reads the filesystem plus, where present, ``metadata.opf`` and the Calibre
     ``metadata.db``. It deliberately does **not** open any EPUB/MOBI/PDF: those
@@ -329,7 +333,7 @@ def scan_books(base) -> list:
     except OSError:
         return []
 
-    files = list(_walk_book_files(base))
+    files = list(_walk_book_files(base, folders))
     if not files:
         return []
 
@@ -346,7 +350,10 @@ def scan_books(base) -> list:
             if found:
                 cover_by_folder[folder] = found
 
-    catalogue = calibre_db.load_catalogue(base / "metadata.db")
+    catalogue: dict = {}
+    for root in dict.fromkeys([base, *(folders.given((KIND_BOOK,)) if folders else ())]):
+        for title, records in calibre_db.load_catalogue(root / "metadata.db").items():
+            catalogue.setdefault(title, []).extend(records)
 
     opf_cache: dict = {}
     candidates = [_candidate_for(path, st, opf_cache, base) for path, st in files]

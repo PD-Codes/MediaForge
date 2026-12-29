@@ -1,0 +1,48 @@
+{# The dialog "Which folder holds what". A page includes it once and opens it
+   with a button that carries data-library-folders; the rest is
+   static/library_folders.js. For admins only, like the routes behind it. #}
+{% import "_library_nav.html" as libnav %}
+{% if not auth_enabled or (current_user and current_user.role == 'admin') %}
+<link rel="stylesheet" href="{{ url_for('static', filename='library_folders.css') }}">
+<div class="modal-overlay" id="libFolders" style="display:none">
+  <div class="lf-modal" role="dialog" aria-modal="true" aria-labelledby="lfTitle" aria-describedby="lfIntro" tabindex="-1">
+    <div class="lf-head">
+      <h2 class="modal-title" id="lfTitle">{{ _('Choose folders') }}</h2>
+      <p id="lfIntro">{{ _('Click what a folder holds. Folders inside it go along until you choose for them.') }}</p>
+      <button type="button" class="modal-close" id="lfClose" aria-label="{{ _('Close') }}">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+    <div class="lf-tools">
+      <nav class="lf-crumbs" id="lfCrumbs" aria-label="{{ _('Folder') }}"></nav>
+      <button type="button" class="btn btn-secondary btn-sm" id="lfSuggest" hidden></button>
+      <input type="search" class="lf-search" id="lfSearch" placeholder="{{ _('Search folders…') }}"
+             aria-label="{{ _('Search folders…') }}" autocomplete="off" hidden>
+    </div>
+    <div class="lf-rows" id="lfRows"></div>
+    <div class="lf-pager" id="lfPager" hidden>
+      <button type="button" class="mf-icon-btn" data-page="-1" aria-label="{{ _('Back') }}">&lsaquo;</button>
+      <span id="lfPageText"></span>
+      <button type="button" class="mf-icon-btn" data-page="1" aria-label="{{ _('Next') }}">&rsaquo;</button>
+      <span class="lf-range-hint" id="lfRangeHint">{{ _('Shift-click sets every folder in between.') }}</span>
+    </div>
+    <form class="lf-add" id="lfAdd">
+      <input type="text" id="lfAddPath" placeholder="{{ _('Add another folder: /mnt/nas/manga') }}"
+             aria-label="{{ _('Path of the folder') }}" autocomplete="off" spellcheck="false">
+      <button type="submit" class="btn btn-secondary btn-sm">{{ _('Add') }}</button>
+    </form>
+    <div class="lf-foot">
+      <span id="lfState" role="status"></span>
+      <button type="button" class="btn btn-secondary btn-sm" id="lfCancel">{{ _('Cancel') }}</button>
+      <button type="button" class="btn btn-primary btn-sm" id="lfSave" disabled>{{ _('Save') }}</button>
+    </div>
+  </div>
+</div>
+<script>
+  window.LIBRARY_FOLDER_KINDS = {
+    {%- for slug in ('video', 'book', 'manga', 'comic') %}{{ slug|tojson }}: {{ libnav.kind_label(slug)|trim|tojson }}, {% endfor -%}
+    none: {{ _('Nothing')|tojson }}
+  };
+</script>
+<script src="{{ url_for('static', filename='library_folders.js') }}"></script>
+{% endif %}

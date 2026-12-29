@@ -95,24 +95,6 @@ function libLangBadge(issue) {
     libEsc(libChapterLang(issue).toUpperCase()) + "</span>";
 }
 
-// The series a file belongs to, as the reader's list of what comes next: the
-// order of the opened series, and on the manga shelf only its own language.
-function libChaptersAround(path) {
-  var found = [];
-  libFlattenComics(libLocations).some(function (it) {
-    var issues = it.series.issues || [];
-    var own = issues.find(function (i) { return i.path === path; });
-    if (!own) return false;
-    found = issues.filter(function (i) {
-      return LIB_KIND !== "manga" || libChapterLang(i) === libChapterLang(own);
-    }).map(function (i) {
-      return { path: i.path, ext: i.ext || "cbz", title: libReaderTitle(it.series, i), key: i.key || "" };
-    });
-    return true;
-  });
-  return found;
-}
-
 function libFlattenComics(locations) {
   var items = [];
   (locations || []).forEach(function (loc) {
@@ -494,7 +476,8 @@ function libPaintComics(items) {
              : libK(t("Keine Comics gefunden. Lege CBZ-, CBR-, CBT-, CB7-, CBA- oder PDF-Dateien in einen Pfad, der der Comic-Mediathek zugeordnet ist — am besten ein Ordner je Reihe.",
                  "No comics found. Put CBZ, CBR, CBT, CB7, CBA or PDF files into a path assigned to the comic library — one folder per series works best."),
                     t("Keine Manga gefunden. Lege CBZ-, CBR-, CBT-, CB7-, CBA- oder PDF-Dateien in einen Pfad, der der Manga-Mediathek zugeordnet ist — am besten ein Ordner je Reihe.",
-                      "No manga found. Put CBZ, CBR, CBT, CB7, CBA or PDF files into a path assigned to the manga library — one folder per series works best.")))) + "</p>";
+                      "No manga found. Put CBZ, CBR, CBT, CB7, CBA or PDF files into a path assigned to the manga library — one folder per series works best.")))) + "</p>" +
+        (libSearchQuery || window.libIsScanning ? "" : libFoldersButton());
     }
     libRenderPagination(0);
     return;
@@ -664,8 +647,7 @@ function libReadIssue(ev, pfx) {
   window.openReader(el.getAttribute("data-comic-path") || "",
                     el.getAttribute("data-comic-ext") || "cbz",
                     el.getAttribute("data-comic-title") || "",
-                    el.getAttribute("data-comic-key") || "",
-                    libChaptersAround(el.getAttribute("data-comic-path")));
+                    el.getAttribute("data-comic-key") || "");
 }
 
 function libIssueCardKey(ev, pfx) {
@@ -760,12 +742,43 @@ function libRenderComicRow(it, pfx, showVol) {
   return h.join("");
 }
 
+/** The opened series is on the wrong shelf: its folder goes to the other one. */
+async function libMoveToOtherShelf() {
+  var it = _libPaintedComics.find(function (i) { return i.series.key === _libOpenSeriesKey; });
+  if (!it) return;
+  var resp = await fetch("/api/library/comic/shelf", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path: it.series.issues[0].path, kind: libK("manga", "comic") })
+  });
+  var data = await resp.json().catch(function () { return {}; });
+  if (data.code === "shared_folder") {
+    _libMoveToast(t("Liegt mit anderen Reihen in einem Ordner. Gib ihr erst einen eigenen.",
+                    "It shares its folder with other series. Give it one of its own first."));
+    return;
+  }
+  if (!resp.ok) { _libMoveToast(t("Aktion fehlgeschlagen", "Action failed")); return; }
+  // Gone from here at once; the scan that follows says the same.
+  libLocations.forEach(function (loc) {
+    loc.comics = (loc.comics || []).filter(function (s) { return s !== it.series; });
+  });
+  _libOpenSeriesKey = null;
+  libRender(libLocations);
+  libUpdateSummary(libLocations);
+  _libMoveToast(libK(t("Steht jetzt im Manga-Regal", "Now on the manga shelf"),
+                     t("Steht jetzt im Comic-Regal", "Now on the comic shelf")));
+}
+
 function libRenderComicDetail(it, pfx) {
   var s = it.series;
   var h = [];
   h.push('<div class="lib-detail-row" id="' + pfx + 'Detail">');
   h.push('<div class="lib-detail-header">');
   h.push('<span class="lib-detail-title">' + libEsc(s.series || "") + "</span>");
+  if (libraryCanDelete) {
+    h.push('<button class="btn btn-ghost btn-sm lib-detail-shelf" onclick="libMoveToOtherShelf()">' +
+           libEsc(libK(t("Gehört zu Manga", "Belongs to manga"), t("Gehört zu Comics", "Belongs to comics"))) + "</button>");
+  }
   h.push('<button class="lib-action-btn lib-detail-close" onclick="libCloseSeries()" aria-label="' +
          libEscAttr(t("Schließen", "Close")) + '">&times;</button>');
   h.push("</div>");
@@ -885,5 +898,5 @@ function libReadComic(ev, btn) {
   var title = btn.getAttribute("data-comic-title") || "";
   var key = btn.getAttribute("data-comic-key") || "";
   if (typeof window.openReader !== "function") return;
-  window.openReader(path, ext, title, key, libChaptersAround(path));
+  window.openReader(path, ext, title, key);
 }

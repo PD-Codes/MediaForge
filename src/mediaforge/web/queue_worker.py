@@ -31,7 +31,7 @@ from .language_groups import (
     resolve_chain,
 )
 from .mediascan import _schedule_mediascan_delayed, _trigger_mediaplayer_refresh
-from .reading_library import target_location
+from .reading_library import target_folder, target_location
 from ..telemetry import client as telemetry_client
 from ..telemetry import events as telemetry_events
 from .runtime_state import (
@@ -949,6 +949,10 @@ def _queue_worker():
                         base = Path.home() / base
                 else:
                     base = Path.home() / "Downloads"
+
+            if _reading:
+                # The location may keep them in a folder of their own.
+                base = target_folder(_reading.kind, item.get("title"), custom_path_id, base)
 
             # Language fallback group (see web/language_groups.py): the item
             # carries a "group:<id>" reference instead of a language label, and

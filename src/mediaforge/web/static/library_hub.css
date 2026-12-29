@@ -130,7 +130,7 @@
   font-size: 0.85rem;
   color: var(--text-muted);
 }
-.lib-hub-foot a { color: var(--accent); }
+.lib-hub-foot .btn { margin-left: 8px; }
 
 /* ── "Coming soon" page (templates/library_soon.html) ── */
 .lib-soon { gap: 8px; }

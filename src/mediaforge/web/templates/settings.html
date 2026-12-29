@@ -481,6 +481,18 @@
       <p class="page-subtitle">{{ _('Media library scanning schedule, scan performance and statistics visibility') }}</p>
     </div>
     <div class="settings-section">
+      <h2>{{ _('Library folders') }}</h2>
+      <div class="settings-row">
+        <div class="settings-row-left">
+          <div class="settings-row-label">{{ _('Which folder holds what') }}</div>
+          <div class="settings-row-desc">{{ _('Movies, series, eBooks, manga and comics: for a whole location or for single folders in it.') }}</div>
+        </div>
+        <div class="settings-row-right">
+          <button type="button" class="btn btn-secondary" data-library-folders="">{{ _('Choose folders') }}</button>
+        </div>
+      </div>
+    </div>
+    <div class="settings-section">
       <h2>{{ _('Media Statistics') }}</h2>
       <div class="settings-row">
         <label class="settings-checkbox-row" for="mediaStatsEnabled">
@@ -807,6 +819,13 @@
          runtime. Empty (and invisible) when no module registered one. #}
       <div id="thirdpartySourceToggles"></div>
     </div>
+    {# One row per manga or book source, filled by settings.js's
+       _renderSourceLanguages(); stays hidden without such a source. #}
+    <div class="settings-section" id="sourceLanguagesSection" hidden>
+      <h2>{{ _('Languages of manga and books') }}</h2>
+      <div class="settings-hint">{{ _('Only chapters in these languages are offered. Titles without any are left out of the search and the start page. What Auto-Sync already follows goes on.') }}</div>
+      <div id="sourceLanguages"></div>
+    </div>
     <div class="settings-section">
       <h2>{{ _('Source order (Start Page v1)') }}</h2>
       <div class="settings-hint">{{ _('Set the order in which sources appear on the start page. Drag the rows or use the arrows. For each source you can also choose whether new or popular items are shown first.') }}</div>
@@ -898,7 +917,10 @@
           <span>{{ _('Comics') }}</span>
         </label>
       </div>
-      <div class="settings-hint">{{ _('Which libraries the default download path feeds. At least one has to stay selected.') }}</div>
+      <div class="settings-hint">
+        {{ _('Which libraries the default download path feeds. At least one has to stay selected.') }}
+        <button type="button" class="lf-link" data-library-folders="">{{ _('Choose for single folders') }}</button>
+      </div>
 
       <h3 class="settings-subtitle" style="margin-top:18px;">{{ _('Default Language') }}</h3>
       <div class="settings-row" style="gap:12px;align-items:flex-end;flex-wrap:wrap;">
@@ -2196,6 +2218,7 @@
     </div>
   </div>
 </div>
+{% include "_library_folders.html" %}
 {% endblock %}
 {% block scripts %}
 <script>

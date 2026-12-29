@@ -3027,6 +3027,8 @@ function applyReadingMode() {
   });
   const resume = document.getElementById("readingResumeBtn");
   if (resume) resume.hidden = true;
+  const modal = document.getElementById("modal");
+  if (modal) modal.classList.toggle("is-unavailable", on && !!currentReading.nothing);
 }
 
 /** The last chosen language, else the one of the app, else English. */
@@ -3042,9 +3044,12 @@ function showReadingLanguage(seq) {
   buildAccordion(currentSeasons.filter((s) => s.language === languageSelect.value), seq);
 }
 
-function readOnline(ep) {
-  const name = [readingNumber(ep), ep.title_en].filter(Boolean).join(" – ");
-  window.openReader(ep.url, "online", [currentSeriesTitle, name].filter(Boolean).join(" – "), ep.url);
+function readOnline(ep, episodes) {
+  const chapters = episodes.map((e) => {
+    const label = [readingNumber(e), e.title_en].filter(Boolean).join(" – ");
+    return { path: e.url, ext: "online", key: e.url, label, title: [currentSeriesTitle, label].filter(Boolean).join(" – ") };
+  });
+  window.openReader(ep.url, "online", chapters[episodes.indexOf(ep)].title, ep.url, chapters);
 }
 
 /** Marks what this account has read online and offers to go on from there. */
@@ -3078,7 +3083,7 @@ async function showReadingProgress(episodes, stale) {
   if (!resume || !ep) return;
   const verb = Object.keys(read).length ? t("Weiterlesen", "Continue reading") : t("Online lesen", "Read online");
   resume.textContent = [verb, readingNumber(ep)].filter(Boolean).join(": ");
-  resume.onclick = () => readOnline(ep);
+  resume.onclick = () => readOnline(ep, episodes);
   resume.hidden = false;
 }
 
@@ -3206,7 +3211,15 @@ async function openSeries(url) {
       return;
     }
     if (seriesData.reading) {
-      currentReading = { kind: seriesData.reading, online: !!seriesData.online };
+      currentReading = {
+        kind: seriesData.reading,
+        online: !!seriesData.online,
+        // Why there is nothing to pick or load, "" if there is something.
+        nothing: (seasonsData.seasons || []).length ? ""
+          : seasonsData.error ? t("Konnte nicht geladen werden: ", "Could not be loaded: ") + seasonsData.error
+          : t("Nur in anderen Sprachen als den eingestellten: ", "Only in other languages than the chosen ones: ") +
+            (seasonsData.other_languages || []).join(", "),
+      };
       applyReadingMode();
     }
     document.getElementById("modal").classList.remove("skeleton");
@@ -3468,7 +3481,7 @@ function buildAccordion(seasons, _seq) {
         if (_sBtn) {
           _sBtn.addEventListener("click", (e) => {
             e.stopPropagation();
-            if (currentReading) readOnline(ep);
+            if (currentReading) readOnline(ep, episodes);
             else streamEpisode(ep.url, title, ep.languages || []);
           });
         }
@@ -3493,6 +3506,12 @@ function buildAccordion(seasons, _seq) {
     episodeSpinner.style.display = "none";
 
     if (currentReading) {
+      if (currentReading.nothing) {
+        const note = document.createElement("p");
+        note.className = "season-note";
+        note.textContent = currentReading.nothing;
+        seasonAccordion.appendChild(note);
+      }
       const episodes = results.flatMap((r) => r.episodes);
       const failed = results.find((r) => r.error);
       if (failed) showToast(failed.error);

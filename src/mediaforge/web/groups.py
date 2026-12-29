@@ -413,6 +413,14 @@ def update_group(group_id: int, *, name=None, description=None,
         conn.close()
 
 
+def share_scope(location_id, like) -> None:
+    """Let every group that may see the location *like* see *location_id* too:
+    a folder of it became a location of its own."""
+    for group in list_groups():
+        if str(like) in group["scope"]:
+            update_group(group["id"], scope=[*group["scope"], str(location_id)])
+
+
 def delete_group(group_id: int) -> tuple[bool, str | None]:
     from .db import get_db
     conn = get_db()

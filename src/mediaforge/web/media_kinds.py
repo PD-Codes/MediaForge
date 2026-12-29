@@ -25,6 +25,10 @@ KIND_MANGA = "manga"
 KIND_COMIC = "comic"
 KIND_MUSIC = "music"
 
+# Stored for a folder that belongs to no library at all. An empty value cannot
+# say that, see parse_kinds().
+KIND_NONE = "none"
+
 # Ordered: this is the order of the sidebar sub-menu and the hub tiles.
 #   slug       -- stable id, used in URLs (/library/<slug>), the DB column and
 #                 the cache; never translate or rename it.
@@ -104,11 +108,14 @@ def parse_kinds(value):
     restored backup from before this column existed -- has to keep showing its
     content. Failing open here is the difference between a wrong-looking
     setting and a library that appears to have lost every file in it.
+    Only KIND_NONE, which somebody has to choose, is an empty list.
     """
     raw = value if isinstance(value, (list, tuple)) else str(value or "").split(",")
+    slugs = [str(item).strip().lower() for item in raw]
+    if slugs == [KIND_NONE]:
+        return []
     out = []
-    for item in raw:
-        slug = str(item).strip().lower()
+    for slug in slugs:
         if slug in _BY_SLUG and slug not in out:
             out.append(slug)
     return out or list(DEFAULT_KINDS)
@@ -122,12 +129,14 @@ def normalize_kinds(value):
     one; in both cases storing them would create a path that claims to hold
     music while nothing on the server can ever index it.
     """
-    kinds = [k for k in parse_kinds(value) if k in SCANNABLE_SLUGS]
-    return ",".join(kinds or DEFAULT_KINDS)
+    kinds = parse_kinds(value)
+    if not kinds:
+        return KIND_NONE
+    return ",".join([k for k in kinds if k in SCANNABLE_SLUGS] or DEFAULT_KINDS)
 
 
 def is_manga_only(value):
-    """True if a path assigned `value` feeds the manga shelf and not the comic
+    """True if a folder assigned `value` feeds the manga shelf and not the comic
     one -- the only case in which its files can be read as manga throughout."""
     kinds = parse_kinds(value)
     return KIND_MANGA in kinds and KIND_COMIC not in kinds

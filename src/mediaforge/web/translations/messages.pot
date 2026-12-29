@@ -9443,3 +9443,82 @@ msgstr ""
 msgid "Close room for everyone"
 msgstr ""
 
+#: src/mediaforge/web/templates/_library_folders.html
+msgid "Click what a folder holds. Folders inside it go along until you choose for them."
+msgstr ""
+
+#: src/mediaforge/web/templates/_library_folders.html
+msgid "Search folders…"
+msgstr ""
+
+#: src/mediaforge/web/templates/_library_folders.html
+msgid "Shift-click sets every folder in between."
+msgstr ""
+
+#: src/mediaforge/web/templates/_library_folders.html
+msgid "Add another folder: /mnt/nas/manga"
+msgstr ""
+
+#: src/mediaforge/web/templates/_library_folders.html
+msgid "Path of the folder"
+msgstr ""
+
+#: src/mediaforge/web/templates/_library_folders.html
+msgid "Nothing"
+msgstr ""
+
+#: src/mediaforge/web/templates/_library_folders.html
+msgid "Choose folders"
+msgstr ""
+
+#: src/mediaforge/web/templates/library_hub.html
+msgid "You decide which folders belong to which library."
+msgstr ""
+
+#: src/mediaforge/web/templates/settings.html
+msgid "Library folders"
+msgstr ""
+
+#: src/mediaforge/web/templates/settings.html
+msgid "Which folder holds what"
+msgstr ""
+
+#: src/mediaforge/web/templates/settings.html
+msgid "Movies, series, eBooks, manga and comics: for a whole location or for single folders in it."
+msgstr ""
+
+#: src/mediaforge/web/templates/settings.html
+msgid "Choose for single folders"
+msgstr ""
+
+#: src/mediaforge/web/templates/base.html
+msgid "Previous chapter"
+msgstr ""
+
+#: src/mediaforge/web/templates/base.html
+msgid "Next chapter"
+msgstr ""
+
+#: src/mediaforge/web/templates/base.html
+msgid "Narrower"
+msgstr ""
+
+#: src/mediaforge/web/templates/base.html
+msgid "Wider"
+msgstr ""
+
+#: src/mediaforge/web/templates/base.html
+msgid "Slower"
+msgstr ""
+
+#: src/mediaforge/web/templates/base.html
+msgid "Faster"
+msgstr ""
+
+#: src/mediaforge/web/templates/settings.html
+msgid "Languages of manga and books"
+msgstr ""
+
+#: src/mediaforge/web/templates/settings.html
+msgid "Only chapters in these languages are offered. Titles without any are left out of the search and the start page. What Auto-Sync already follows goes on."
+msgstr ""

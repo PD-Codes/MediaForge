@@ -179,9 +179,12 @@ def sse_headers() -> dict:
     ``X-Accel-Buffering: no`` is the one that is easy to forget: behind nginx
     the stream is buffered by default and the client sees nothing until the
     buffer fills, which for these small messages is approximately never.
+
+    Note: ``Connection: keep-alive`` is deliberately omitted -- ``Connection``
+    is an HTTP/1.1 hop-by-hop header forbidden in WSGI responses by PEP 3333,
+    and Waitress raises an ``AssertionError`` when a WSGI app sets it.
     """
     return {
         "Cache-Control": "no-cache, no-transform",
-        "Connection": "keep-alive",
         "X-Accel-Buffering": "no",
     }

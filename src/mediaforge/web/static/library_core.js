@@ -341,6 +341,13 @@ function libRepaint() {
 }
 
 
+/** For an empty shelf: opens the dialog of library_folders.js, if this account
+ *  may change what is in there. */
+function libFoldersButton() {
+  return libraryCanDelete ? '<button type="button" class="btn btn-secondary btn-sm" data-library-folders="' + LIB_KIND + '">' +
+    t("Ordner festlegen", "Choose folders") + "</button>" : "";
+}
+
 // ---- Pagination ----
 
 function libTotalPages(total) {

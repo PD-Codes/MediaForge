@@ -740,6 +740,7 @@ async function testCrunchyroll(btn) {
       } else {
         const map = {
           login_failed: t("✗ Login fehlgeschlagen — Zugangsdaten prüfen", "✗ Login failed — check credentials"),
+          login_refused: t("✗ Nicht an den Zugangsdaten gescheitert: ", "✗ Not because of the credentials: ") + (d.detail || ""),
           missing_credentials: t("✗ Bitte E-Mail und Passwort angeben", "✗ Please enter email and password"),
           cloudflare: t("✗ Von Cloudflare blockiert — später erneut versuchen", "✗ Blocked by Cloudflare — try again later"),
           library_unavailable: t("✗ Crunchyroll-Bibliothek nicht verfügbar", "✗ Crunchyroll library unavailable"),

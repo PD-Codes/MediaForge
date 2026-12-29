@@ -3791,8 +3791,59 @@ function _renderThirdpartySourceToggles(list) {
   });
 }
 
+/** A language in the words of the user's own; the sources write a few codes
+ *  their own way. */
+function _languageName(lang) {
+  try {
+    const code = { "es-la": "es-419" }[lang.code] || lang.code;
+    return new Intl.DisplayNames([window.__LANG || "en"], { type: "language", languageDisplay: "standard" }).of(code);
+  } catch (e) {
+    return lang.label;
+  }
+}
+
+/** Which languages of each manga and book source to show: "All", or the ones
+ *  clicked. */
+function _renderSourceLanguages(languages) {
+  const host = document.getElementById("sourceLanguages");
+  if (!host) return;
+  document.getElementById("sourceLanguagesSection").hidden = !Object.keys(languages).length;
+  host.replaceChildren(...Object.entries(languages).map(([id, source]) => {
+    const row = document.createElement("div");
+    row.className = "source-languages";
+    const name = document.createElement("span");
+    name.textContent = source.label;
+    const chips = document.createElement("div");
+    chips.className = "lf-chips lf-chips--wrap";
+    [{ code: "" }, ...source.offered].forEach((lang) => {
+      const chip = document.createElement("button");
+      const on = lang.code ? source.shown.includes(lang.code) : !source.shown.length;
+      chip.type = "button";
+      chip.className = "lf-chip" + (on ? " is-on" : "");
+      chip.textContent = lang.code ? _languageName(lang) : t("Alle", "All");
+      chip.setAttribute("aria-pressed", on);
+      chip.addEventListener("click", async () => {
+        const before = source.shown;
+        const shown = !lang.code ? [] : on ? before.filter((c) => c !== lang.code) : [...before, lang.code];
+        source.shown = shown;       // at once: the next click may come before the answer
+        _renderSourceLanguages(languages);
+        [...host.querySelectorAll(".lf-chip")].find((c) => c.dataset.key === chip.dataset.key).focus();
+        const ok = await _putSettings({ ["source_languages_" + id]: shown }, t("Sprachen gespeichert", "Languages saved"));
+        if (ok || source.shown !== shown) return;
+        source.shown = before;
+        _renderSourceLanguages(languages);
+      });
+      chip.dataset.key = id + ":" + lang.code;
+      chips.appendChild(chip);
+    });
+    row.append(name, chips);
+    return row;
+  }));
+}
+
 function _loadSourceSettings(sources) {
   sources = sources || {};
+  _renderSourceLanguages(sources.languages || {});
   // Which sources exist is a runtime answer now (a module can register one),
   // so the id list comes from the server instead of being repeated here. The
   // five built-ins stay as the fallback for an older/failed response.

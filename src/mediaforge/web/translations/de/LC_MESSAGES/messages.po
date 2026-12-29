@@ -12965,3 +12965,83 @@ msgstr "Auto"
 #: src/mediaforge/web/templates/integrations.html
 msgid "Sources not used"
 msgstr "Nicht genutzte Quellen"
+
+#: src/mediaforge/web/templates/_library_folders.html
+msgid "Click what a folder holds. Folders inside it go along until you choose for them."
+msgstr "Klick an, was ein Ordner enthält. Unterordner übernehmen das, bis du für sie etwas anderes festlegst."
+
+#: src/mediaforge/web/templates/_library_folders.html
+msgid "Search folders…"
+msgstr "Ordner suchen…"
+
+#: src/mediaforge/web/templates/_library_folders.html
+msgid "Shift-click sets every folder in between."
+msgstr "Umschalt+Klick setzt alle Ordner dazwischen."
+
+#: src/mediaforge/web/templates/_library_folders.html
+msgid "Add another folder: /mnt/nas/manga"
+msgstr "Weiteren Ordner hinzufügen: /mnt/nas/manga"
+
+#: src/mediaforge/web/templates/_library_folders.html
+msgid "Path of the folder"
+msgstr "Pfad des Ordners"
+
+#: src/mediaforge/web/templates/_library_folders.html
+msgid "Nothing"
+msgstr "Nichts"
+
+#: src/mediaforge/web/templates/_library_folders.html
+msgid "Choose folders"
+msgstr "Ordner festlegen"
+
+#: src/mediaforge/web/templates/library_hub.html
+msgid "You decide which folders belong to which library."
+msgstr "Du bestimmst, welche Ordner zu welcher Bibliothek gehören."
+
+#: src/mediaforge/web/templates/settings.html
+msgid "Library folders"
+msgstr "Ordner der Mediathek"
+
+#: src/mediaforge/web/templates/settings.html
+msgid "Which folder holds what"
+msgstr "Was in welchem Ordner liegt"
+
+#: src/mediaforge/web/templates/settings.html
+msgid "Movies, series, eBooks, manga and comics: for a whole location or for single folders in it."
+msgstr "Filme, Serien, eBooks, Manga und Comics: für einen ganzen Speicherort oder für einzelne Ordner darin."
+
+#: src/mediaforge/web/templates/settings.html
+msgid "Choose for single folders"
+msgstr "Für einzelne Ordner festlegen"
+
+#: src/mediaforge/web/templates/base.html
+msgid "Previous chapter"
+msgstr "Vorheriges Kapitel"
+
+#: src/mediaforge/web/templates/base.html
+msgid "Next chapter"
+msgstr "Nächstes Kapitel"
+
+#: src/mediaforge/web/templates/base.html
+msgid "Narrower"
+msgstr "Schmaler"
+
+#: src/mediaforge/web/templates/base.html
+msgid "Wider"
+msgstr "Breiter"
+
+#: src/mediaforge/web/templates/base.html
+msgid "Slower"
+msgstr "Langsamer"
+
+#: src/mediaforge/web/templates/base.html
+msgid "Faster"
+msgstr "Schneller"
+
+#: src/mediaforge/web/templates/settings.html
+msgid "Languages of manga and books"
+msgstr "Sprachen von Manga und Büchern"
+
+#: src/mediaforge/web/templates/settings.html
+msgid "Only chapters in these languages are offered. Titles without any are left out of the search and the start page. What Auto-Sync already follows goes on."
+msgstr "Nur Kapitel in diesen Sprachen werden angeboten. Titel ohne solche fehlen in der Suche und auf der Startseite. Was Auto-Sync schon verfolgt, läuft weiter."

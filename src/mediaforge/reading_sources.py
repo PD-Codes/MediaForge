@@ -39,7 +39,8 @@ from .config import DEFAULT_USER_AGENT
 from .logger import get_logger
 from .models.common.common import clean_title, download_progress
 from .netguard import public_only
-from .providers import Provider, normalize_url, register_provider, resolve_provider, unregister_provider
+from .providers import (
+    Provider, all_providers, normalize_url, register_provider, resolve_provider, unregister_provider)
 
 logger = get_logger(__name__)
 
@@ -78,6 +79,7 @@ class ReadingSource:
     chapters: Optional[Callable] = None
     pages: Optional[Callable] = None
     file: Optional[Callable] = None
+    languages: tuple = ()
     headers: dict = field(default_factory=dict)
 
 
@@ -97,7 +99,7 @@ class _UrlForm:
 
 
 def register_reading_source(item_id, source_id, label, *, kind, url_pattern, search,
-                            details, chapters=None, pages=None, file=None,
+                            details, chapters=None, pages=None, file=None, languages=(),
                             feed=None, headers=None, adult=False, color=None) -> None:
     """Add a manga or book source from a module's ``register(app)``.
 
@@ -125,6 +127,10 @@ def register_reading_source(item_id, source_id, label, *, kind, url_pattern, sea
       into a CBZ with ComicInfo.xml and can show them without a download. *Or*
       ``file(chapter) -> {"url", "ext"}`` for a finished EPUB/PDF. ``chapter`` is
       the module's own dict plus ``title_url`` and ``language``.
+    - ``languages``: the codes the site has chapters in. The user picks from
+      them which ones to see (Settings -> Sources); the title window goes by
+      that itself, ``search`` and ``feed`` have to, with
+      :func:`shown_languages`. Missing: every language MediaForge knows.
     - ``headers``: sent with every image and file request (e.g. ``Referer``).
     - ``adult``: 18+, see ``search.register_search_source``.
     - ``color``: hex color of the source's dot on the home page.
@@ -147,7 +153,7 @@ def register_reading_source(item_id, source_id, label, *, kind, url_pattern, sea
     title_re = re.compile(url_pattern)
     source = ReadingSource(source_id=source_id, label=str(label or source_id), kind=kind,
                            title_re=title_re, details=details, chapters=chapters, pages=pages,
-                           file=file, headers=dict(headers or {}))
+                           file=file, languages=tuple(languages or _LANGUAGES), headers=dict(headers or {}))
     media_type = "adult" if adult else READING_KINDS[kind]
     try:
         register_provider(item_id, Provider(
@@ -177,6 +183,24 @@ def reading_source_for(url) -> Optional[ReadingSource]:
         return resolve_provider(url).reading if url else None
     except ValueError:
         return None
+
+
+def reading_sources() -> dict:
+    """Every registered manga and book source by its ``source_id``."""
+    return {p.reading.source_id: p.reading for p in all_providers() if p.reading}
+
+
+def languages_setting(source_id) -> str:
+    """Name of the setting behind :func:`shown_languages`: codes with commas."""
+    return "source_languages_" + source_id
+
+
+def shown_languages(source_id) -> list:
+    """The language codes the user wants to see of a source, [] for all."""
+    from .web.db import get_setting
+    source = reading_sources().get(source_id)
+    chosen = str(get_setting(languages_setting(source_id), "") or "").split(",")
+    return [code for code in source.languages if code in chosen] if source else []
 
 
 def is_chapter_url(url) -> bool:

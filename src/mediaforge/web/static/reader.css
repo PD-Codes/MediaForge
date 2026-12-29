@@ -94,6 +94,23 @@ body.reader-open { overflow: hidden; }
 .mfr.is-idle .mfr-head { opacity: 0; transform: translateY(-100%); pointer-events: none; }
 .mfr.is-idle .mfr-foot { opacity: 0; transform: translateY(100%); pointer-events: none; }
 
+/* How far you are, while the bars are away. */
+.mfr[data-kind="comic"]::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  z-index: 3;
+  width: var(--mfr-at, 0%);
+  height: 3px;
+  background: var(--accent);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.28s ease;
+}
+.mfr[data-kind="comic"].is-idle::after { opacity: 0.7; }
+.mfr.is-rtl[data-kind="comic"]::after { left: auto; right: 0; }
+
 .mfr-head {
   top: 0;
   display: flex;
@@ -141,6 +158,9 @@ body.reader-open { overflow: hidden; }
 .mfr-btn.active { border-color: var(--accent); color: var(--accent); }
 .mfr-btn svg { width: 16px; height: 16px; }
 .mfr-btn[hidden] { display: none; }
+.mfr-btn:disabled { opacity: 0.35; cursor: default; }
+#readerAuto .mfr-pause, #readerAuto.is-running .mfr-play { display: none; }
+#readerAuto.is-running .mfr-pause { display: inline; }
 
 /* ---- stage ------------------------------------------------------- */
 .mfr-stage {
@@ -270,13 +290,13 @@ body.reader-open { overflow: hidden; }
    It scrolls in both directions because two of the three fit modes
    deliberately overflow: filling the width of a phone means scrolling
    down a tall page, and original size means panning a scan that is
-   larger than any screen. */
+   larger than any screen.
+
+   Unlike a book it has the whole window: a picture is not text that has to
+   start below the header, and the bars are rarely there. */
 #readerComic {
   position: absolute;
-  top: var(--mfr-head-h);
-  bottom: var(--mfr-foot-h);
-  left: 0;
-  right: 0;
+  inset: 0;
   overflow: auto;
   background: var(--mfr-bg);
   -webkit-overflow-scrolling: touch;
@@ -284,22 +304,25 @@ body.reader-open { overflow: hidden; }
   overscroll-behavior: contain;
 }
 #readerComic[hidden] { display: none; }
+.mfr.is-idle.is-still #readerComic { cursor: none; }
+/* The panel beside the page keeps the bars on screen. */
+@media (min-width: 1200px) {
+  .mfr.has-panel #readerComic { top: var(--mfr-head-h); bottom: var(--mfr-foot-h); }
+}
 
 /* `width: fit-content` with `min-width: 100%` is what lets the row both
    centre when it is narrower than the stage and stay fully reachable when
    it is wider -- plain `justify-content: center` puts the left edge of an
-   overflowing row out of the scroll container's reach. */
+   overflowing row out of the scroll container's reach. The same goes for
+   its height. */
 .mfr-comic-view {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 2px;
   width: fit-content;
   min-width: 100%;
   min-height: 100%;
   margin: 0 auto;
-  padding: 8px;
-  box-sizing: border-box;
 }
 
 .mfr-comic-img {
@@ -308,8 +331,6 @@ body.reader-open { overflow: hidden; }
   /* Nothing here sets a size: reader.js does, in pixels, once it knows the
      page's ratio. Until then the element has no box and nothing jumps. */
   background: rgba(128, 128, 128, 0.08);
-  border-radius: 2px;
-  box-shadow: 0 2px 14px rgba(0, 0, 0, 0.35);
   /* A page arriving mid-read should appear, not snap in. */
   opacity: 0;
   transition: opacity 0.18s ease;
@@ -327,28 +348,53 @@ body.reader-open { overflow: hidden; }
   border: 1px dashed var(--mfr-line);
 }
 
-/* In a spread the two pages meet in the middle like a bound book, so the
-   inner corners lose their radius and the outer shadow stays. */
-.mfr-comic-view.is-spread .mfr-comic-img:first-child { border-radius: 2px 0 0 2px; }
-.mfr-comic-view.is-spread .mfr-comic-img:last-child  { border-radius: 0 2px 2px 0; }
-
 /* Read right to left: the lower page of a spread lies on the right. */
 .mfr-comic-view.is-rtl { flex-direction: row-reverse; }
-.mfr-comic-view.is-rtl.is-spread .mfr-comic-img:first-child { border-radius: 0 2px 2px 0; }
-.mfr-comic-view.is-rtl.is-spread .mfr-comic-img:last-child  { border-radius: 2px 0 0 2px; }
 
 /* The strip: page under page without a gap. reader.js sizes the boxes and
    keeps the reading place itself, hence no scroll anchoring. */
 #readerComic { overflow-anchor: none; }
-.mfr-comic-strip { width: fit-content; min-width: 100%; }
+.mfr-comic-strip { width: fit-content; min-width: 100%; padding-top: var(--mfr-head-h); }
 .mfr-strip-page {
   margin: 0 auto;
   background: rgba(128, 128, 128, 0.08);
 }
-.mfr-strip-page img { display: block; width: 100%; height: 100%; }
+/* Reaches a pixel under the next one: on a scaled screen two edges do not meet
+   exactly, and the background showed between them as a thin line. */
+.mfr-strip-page img { display: block; width: 100%; height: calc(100% + 1px); }
 .mfr-strip-page.is-broken { box-sizing: border-box; border: 1px dashed var(--mfr-line); }
 .mfr-comic-img.is-broken,
-.mfr-strip-page.is-broken { color: var(--mfr-muted); font-size: 0.8rem; }
+.mfr-strip-page.is-broken { color: var(--mfr-muted); font-size: 0.8rem; cursor: pointer; }
+
+/* Below the last page. High enough that nothing of it is left on screen when
+   the next chapter opens at the very bottom. */
+.mfr-strip-end {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  min-height: 50%;
+  padding: 24px;
+  color: var(--mfr-muted);
+  font-size: 0.86rem;
+  text-align: center;
+}
+.mfr-strip-end.has-next { height: 100%; }
+.mfr-strip-end p { margin: 0; }
+.mfr-strip-end .mfr-btn {
+  max-width: 100%;
+  height: auto;
+  min-height: 44px;
+  padding: 10px 20px;
+  font-size: 0.95rem;
+}
+.mfr-strip-end.is-due .mfr-btn { animation: mfr-due 0.8s linear forwards; }
+@keyframes mfr-due { to { box-shadow: 0 0 0 6px var(--mfr-line); } }
+
+/* The page itself takes clicks and swipes, up to its edges. The buttons stay
+   for those who do not see it. */
+.mfr[data-kind="comic"] .mfr-tap { pointer-events: none; }
 /* They would cover the scroll area and swallow the scrolling over them. */
 .is-strip .mfr-tap,
 .mfr[data-kind="pdf"] .mfr-tap,
@@ -362,12 +408,6 @@ body.reader-open { overflow: hidden; }
 
 /* The toast that names the next chapter, above the overlay and its footer. */
 body.reader-open .toast { z-index: 4100; bottom: 96px; }
-
-/* Fitting to the width means the page is expected to be taller than the
-   stage, so the row starts at the top instead of centring a page whose
-   bottom half is below the fold. */
-#readerComic[data-fit="width"] .mfr-comic-view,
-#readerComic[data-fit="native"] .mfr-comic-view { align-items: flex-start; }
 
 /* Tap zones for turning pages -- a phone has no keyboard and the buttons in
    the footer are a long reach with one hand. */
@@ -413,10 +453,12 @@ body.reader-open .toast { z-index: 4100; bottom: 96px; }
 /* ---- side panel --------------------------------------------------- */
 .mfr-toc {
   position: absolute;
-  top: var(--mfr-head-h);
-  bottom: var(--mfr-foot-h);
+  top: 0;
+  bottom: 0;
   left: 0;
   width: 380px;
+  /* Down to behind the bars, or a comic shows in the gap. */
+  padding: var(--mfr-head-h) 0 var(--mfr-foot-h);
   display: flex;
   flex-direction: column;
   background: var(--mfr-panel);
@@ -509,6 +551,17 @@ body.reader-open .toast { z-index: 4100; bottom: 96px; }
   cursor: pointer;
 }
 .mfr-toc-item:hover { background: var(--mfr-line); }
+.mfr-toc-chapter { display: flex; justify-content: space-between; gap: 12px; }
+.mfr-toc-chapter [data-read] { flex: 0 0 auto; color: var(--mfr-muted); font-size: 0.76rem; font-weight: 400; }
+.mfr-pager {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 10px 0 4px;
+  color: var(--mfr-muted);
+  font-size: 0.8rem;
+}
 .mfr-toc-empty { padding: 12px; font-size: 0.84rem; color: var(--mfr-muted); }
 
 /* The chapter you are in, so opening the list answers "where am I" before you
@@ -778,6 +831,7 @@ body.reader-open .toast { z-index: 4100; bottom: 96px; }
   cursor: pointer;
   transition: background 0.14s, color 0.14s;
 }
+.mfr-seg output { flex: 1 1 0; align-self: center; color: var(--mfr-muted); font-size: 0.78rem; text-align: center; }
 .mfr-seg button:hover { color: var(--mfr-fg); }
 .mfr-seg button.active {
   background: var(--mfr-bg);
@@ -967,7 +1021,7 @@ body.reader-open .toast { z-index: 4100; bottom: 96px; }
 
 /* ---- reduced motion ------------------------------------------------ */
 @media (prefers-reduced-motion: reduce) {
-  .mfr-head, .mfr-foot, .mfr-sheet, .mfr-btn { transition: none; animation: none; }
+  .mfr-head, .mfr-foot, .mfr-sheet, .mfr-btn, .mfr-strip-end .mfr-btn { transition: none; animation: none; }
   .mfr-marks--hit { animation: none; }
 }
 
@@ -995,6 +1049,8 @@ body.reader-open .toast { z-index: 4100; bottom: 96px; }
 }
 .mfr-btn--aa:hover { background: var(--mfr-hover); color: var(--mfr-fg); }
 .mfr-btn--aa.active { background: var(--mfr-hover); color: var(--mfr-fg); }
+.mfr-btn--aa span { display: inline-flex; }
+.mfr-btn--aa span[hidden] { display: none; }
 
 .mfr-head .mfr-title {
   font-size: 0.9rem;
@@ -1018,18 +1074,14 @@ body.reader-open .toast { z-index: 4100; bottom: 96px; }
   .mfr-chapter { flex: 1 1 0; order: 1; max-width: none; padding-left: 6px; font-size: 0.73rem; }
   .mfr-where { order: 1; margin-left: auto; padding-right: 6px; font-size: 0.73rem; }
   .mfr-where .mfr-progress-label { font-size: inherit; min-width: 0; }
-  #readerPrevBtn { order: 3; }
+  #readerPrevChapter, #readerPrevBtn { order: 3; }
   .mfr-seek { order: 4; }
-  #readerNextBtn { order: 5; }
-  .mfr-btn--aa { order: 6; }
+  #readerNextBtn, #readerNextChapter { order: 5; }
+  #readerAuto, .mfr-btn--aa { order: 6; }
+  /* A tap or a swipe turns the page, the room is for the line. */
+  .mfr[data-kind="comic"] #readerPrevBtn, .mfr[data-kind="comic"] #readerNextBtn { display: none; }
   .mfr-foot-zoom { display: none; }
   .mfr-narrow-only:not([hidden]) { display: flex; }
-
-  /* Every pixel of a phone screen belongs to the page. reader.js already
-     refuses to lay out a spread this narrow, so the gutter is the only
-     thing left to give back. */
-  .mfr-comic-view { padding: 2px; gap: 0; }
-  .mfr-comic-img { border-radius: 0; box-shadow: none; }
 }
 
 /* The one-page-at-a-time stage has no scroll animation to inherit, but the

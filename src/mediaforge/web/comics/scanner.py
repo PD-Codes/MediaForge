@@ -36,6 +36,9 @@ import os
 import re
 import time
 
+from ..media_kinds import COMIC_SHELF_SLUGS
+from ..media_kinds import KIND_COMIC
+from ..media_kinds import KIND_MANGA
 from ..media_types import COMIC_ARCHIVE_EXTS
 from ..media_types import COMIC_EXTS
 from ...logger import get_logger
@@ -68,7 +71,7 @@ _ALWAYS_KEEP = frozenset({"path", "file", "key", "number", "size", "readable"})
 
 # The ComicInfo-derived fields of a row, i.e. what a reused row carries over.
 _META_FIELDS = ("number", "volume", "title", "year", "summary", "publisher",
-                "writers", "characters", "language", "page_count", "rtl")
+                "writers", "characters", "language", "page_count", "rtl", "manga")
 
 # Directories that never hold comics, skipped whole.
 _SKIP_DIRS = frozenset({
@@ -93,12 +96,16 @@ _MAX_FILES = 200000
 _LANG_TAG_RE = re.compile(r"\s*\[([a-z]{2,3}(?:-[a-z0-9]{2,8})?)\]$", re.I)
 
 
-def _walk_comic_files(base: Path):
-    """(path, stat) for every comic file below `base`."""
+def _walk_comic_files(base: Path, folders=None):
+    """(path, stat, shelves of its folder) for every comic file below `base`."""
     seen = 0
     for root, dirs, files in os.walk(base, followlinks=False):
-        dirs[:] = [d for d in dirs if d.lower() not in _SKIP_DIRS and not d.startswith(".")]
-        for name in files:
+        here = Path(root)
+        dirs[:] = [d for d in dirs if d.lower() not in _SKIP_DIRS and not d.startswith(".")
+                   and (folders is None or folders.reaches(here / d, COMIC_SHELF_SLUGS))]
+        shelves = (KIND_COMIC,) if folders is None else tuple(
+            kind for kind in COMIC_SHELF_SLUGS if kind in folders.of(here))
+        for name in files if shelves else ():
             if name.startswith("."):
                 continue
             if Path(name).suffix.lower() not in COMIC_EXTS:
@@ -108,14 +115,14 @@ def _walk_comic_files(base: Path):
                 logger.warning("[Comics] %s holds more than %d comic files -- stopping the walk",
                                base, _MAX_FILES)
                 return
-            full = Path(root) / name
+            full = here / name
             try:
                 st = full.stat()
             except OSError:
                 continue
             if not st.st_size:
                 continue                      # a zero-byte file is a failed copy
-            yield full, st
+            yield full, st, shelves
 
 
 def _read_container(path: Path, ext: str, deadline: float):
@@ -206,6 +213,7 @@ def _issue_from(path: Path, st, base: Path, deadline: float, manga: bool = False
         "language": meta.get("language") or (lang_tag.group(1).lower() if lang_tag else ""),
         "page_count": meta.get("page_count", 0),
         "rtl": bool(meta.get("rtl")),
+        "manga": {True: "yes", False: "no"}.get(meta.get("manga"), ""),
     }
     return _issue_row(path, st, fmt, fields, meta_pending)
 
@@ -283,6 +291,9 @@ def _issue_row(path: Path, st, fmt: str, fields: dict, meta_pending: bool) -> di
         "language": fields["language"],
         "page_count": fields["page_count"],
         "rtl": bool(fields["rtl"]),
+        # What the file itself says; "?" when a folder of manga and comics had
+        # to know and it says nothing (see scan_comics).
+        "manga": fields["manga"],
         "size": int(getattr(st, "st_size", 0) or 0),
         "added_at": int(getattr(st, "st_mtime", 0) or 0),
         # ComicInfo.xml not read yet (time budget) -- see _read_container().
@@ -328,27 +339,36 @@ def _pick(issues, field):
 
 
 def _reuse_index(previous) -> dict:
-    """``{(path, size, int(mtime)): (row, series)}`` of the previous scan's rows
-    that may be taken over: everything but the rows whose ComicInfo.xml was
-    skipped for time, which are read again instead. *series* is the row's own
-    series spelling -- kept in the row when it differs from its group's,
-    otherwise the group's (see scan_comics)."""
+    """``{(path, size, int(mtime)): (row, series, read as manga)}`` of the
+    previous scan's rows that may be taken over: everything but the rows whose
+    ComicInfo.xml was skipped for time, which are read again instead. *series*
+    is the row's own series spelling -- kept in the row when it differs from its
+    group's, otherwise the group's (see scan_comics)."""
     index = {}
     for group in previous or ():
         name = group.get("series") or ""
+        as_manga = group.get("kinds") == [KIND_MANGA]
         for row in group.get("issues") or ():
             if not row.get("path") or row.get("meta_pending"):
                 continue
             key = (row["path"], row.get("size") or 0, row.get("added_at") or 0)
-            index[key] = (row, row.get("series") or name)
+            index[key] = (row, row.get("series") or name, as_manga)
     return index
 
 
-def scan_comics(base, previous=None, manga=False) -> list:
+def _name_key(issue) -> str:
+    name = issue.get("series") or ""
+    return identity.normalize(name) or name.casefold()
+
+
+def scan_comics(base, previous=None, folders=None) -> list:
     """Index one library location. Returns a list of series dicts.
 
-    *manga*: the location holds manga only; see _series_key(). *previous* must
-    come from a scan with the same value.
+    *folders* (library_folders.FolderKinds) says which folders hold comics and
+    which hold manga; without it everything is a comic. In a folder for both,
+    each series goes by what its files say (ComicInfo.xml). One that says
+    nothing follows a series of the same name elsewhere in the location, and is
+    on both shelves if there is none. The "kinds" of a series are its shelves.
 
     *previous* is this location's result of the last scan (same
     COMICS_FORMAT_VERSION; anything else must not be passed). A file whose
@@ -367,25 +387,52 @@ def scan_comics(base, previous=None, manga=False) -> list:
 
     reuse = _reuse_index(previous)
     deadline = time.monotonic() + _COMICINFO_TIME_BUDGET
-    buckets: dict = {}
-    for path, st in _walk_comic_files(base):
+
+    def _read(path, st, manga):
         try:
-            old = reuse.get((str(path), int(st.st_size), int(st.st_mtime)))
-            if old is not None:
-                issue = _issue_reused(path, st, *old)
-            else:
-                issue = _issue_from(path, st, base, deadline, manga)
+            return _issue_from(path, st, base, deadline, manga)
         except Exception:
             # One unreadable file must not cost the whole location.
             logger.debug("[Comics] Skipping %s", path, exc_info=True)
+            return None
+
+    found = []                  # [path, stat, shelves of its folder, issue, read as manga]
+    says = {}                   # series -> [manga, comic], from what is certain
+    for path, st, shelves in _walk_comic_files(base, folders):
+        ask = len(shelves) > 1
+        manga = shelves == (KIND_MANGA,)
+        row, series, was_manga = reuse.get(
+            (str(path), int(st.st_size), int(st.st_mtime)), (None, "", False))
+        if row is not None and ("manga" in row if ask else was_manga == manga):
+            issue, manga = _issue_reused(path, st, row, series), was_manga
+        else:
+            issue = _read(path, st, manga)
+        if issue is None:
             continue
-        buckets.setdefault(_series_key(issue, manga), []).append(issue)
+        found.append((path, st, shelves, issue, manga))
+        said = issue.setdefault("manga", "?") if ask else "yes" if manga else "no"
+        if said != "?":
+            says.setdefault(_name_key(issue), [0, 0])[said == "no"] += 1
+
+    buckets: dict = {}
+    for path, st, shelves, issue, manga in found:
+        if len(shelves) > 1:
+            as_manga, as_comic = says.get(_name_key(issue), (0, 0))
+            if as_manga != as_comic:
+                shelves = (KIND_MANGA if as_manga > as_comic else KIND_COMIC,)
+            if manga != (shelves == (KIND_MANGA,)):
+                manga = not manga
+                again = _read(path, st, manga)
+                if again:
+                    issue = dict(again, manga=issue["manga"])
+        buckets.setdefault((_series_key(issue, manga), shelves), []).append(issue)
 
     if not buckets:
         return []
 
     out = []
-    for key, issues in buckets.items():
+    for (key, shelves), issues in buckets.items():
+        manga = shelves == (KIND_MANGA,)
         # "series" survived this far so grouping could use it; from here the
         # series object carries it and 5,000 copies of the same string do not.
         # An issue keeps its own only where it is spelled differently from the
@@ -416,6 +463,7 @@ def scan_comics(base, previous=None, manga=False) -> list:
             "added_at": max((i.get("added_at") or 0) for i in issues),
             "issues": [{k: v for k, v in i.items() if k != "series" or v != series_name}
                        for i in issues],
+            "kinds": list(shelves),
         })
 
     out.sort(key=lambda s: (s["sort_series"], s["volume"]))

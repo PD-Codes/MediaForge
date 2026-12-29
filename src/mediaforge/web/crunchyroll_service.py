@@ -55,6 +55,7 @@ try:  # pragma: no cover - import guard
         EncryptedFileSessionStore,
         generate_key,
         CrunchyrollError,
+        InvalidCredentialsError,
         LoginError,
         CloudflareBlockError,
     )
@@ -66,6 +67,7 @@ except Exception as _exc:  # pragma: no cover - import guard
     EncryptedFileSessionStore = None  # type: ignore
     generate_key = None  # type: ignore
     CrunchyrollError = Exception  # type: ignore
+    InvalidCredentialsError = Exception  # type: ignore
     LoginError = Exception  # type: ignore
     CloudflareBlockError = Exception  # type: ignore
     _IMPORT_OK = False
@@ -298,8 +300,8 @@ def get_client() -> Any:
             # established connection, never on a failed login below.
             _report_crunchyroll_used()
             return _client
-        except LoginError:
-            logger.warning("[Crunchyroll] login failed — check credentials")
+        except LoginError as exc:
+            logger.warning("[Crunchyroll] login failed: %s", exc)
             kind = "login"
         except CloudflareBlockError:
             logger.warning("[Crunchyroll] blocked by Cloudflare")
@@ -431,8 +433,10 @@ def test_connection(email: str, password: str, locale: str, anon: bool,
                 client.http.close()
             except Exception:
                 pass
-    except LoginError:
+    except InvalidCredentialsError:
         return {"ok": False, "error": "login_failed"}
+    except LoginError as exc:
+        return {"ok": False, "error": "login_refused", "detail": str(exc)}
     except CloudflareBlockError:
         return {"ok": False, "error": "cloudflare"}
     except Exception as exc:

@@ -104,3 +104,42 @@ def test_impersonating_session_keeps_its_own_user_agent():
     plain = Sess(None)
     CrunchyrollClient(Config(), http_session=plain)
     assert "User-Agent" in plain.headers
+
+
+class _Answer:
+    def __init__(self, status, text):
+        self.status_code, self.text = status, text
+
+
+@pytest.mark.parametrize("status, text, error, said", [
+    (401, '{"code": "auth.obtain_access_token.invalid_credentials", "error": "invalid_grant"}',
+     "InvalidCredentialsError", "password is wrong"),
+    (400, '{"context": [], "error": "unsupported_grant_type"}', "LoginError", "unsupported_grant_type"),
+])
+def test_password_login_comes_from_the_app(svc, monkeypatch, caplog, status, text, error, said):
+    """With a browser's user agent the token endpoint refuses every password,
+    and that read "check credentials"."""
+    from mediaforge.vendor import crunchyroll_api as api
+
+    class Sess:
+        impersonate = "chrome"
+
+        def __init__(self):
+            self.headers, self.sent = {}, []
+
+        def post(self, url, headers=None, data=None, timeout=None):
+            self.sent.append((headers["User-Agent"], data["grant_type"]))
+            return _Answer(status, text)
+
+        def close(self):
+            pass
+
+    session = Sess()
+    monkeypatch.setattr(crs, "_make_http_session", lambda: session)
+    monkeypatch.setattr(crs, "_get_session_key", lambda: None)
+    assert crs.get_client() is None
+    assert session.sent == [(api.USER_AGENT, "password")] and "ANDROIDTV" in api.USER_AGENT
+    assert said in caplog.text and "User-Agent" not in session.headers
+
+    tested = crs.test_connection("a@b.de", "pw", "de-DE", False)
+    assert tested["error"] == {"InvalidCredentialsError": "login_failed", "LoginError": "login_refused"}[error]

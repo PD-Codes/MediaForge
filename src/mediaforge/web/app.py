@@ -1069,7 +1069,7 @@ def create_app(auth_enabled=True, sso_enabled=False, force_sso=False):
 
     from .routes.library import (
         _lib_build_scan_targets, _lib_do_scan, _lib_stale_targets, _lib_start_auto_rescan,
-        _lib_watcher_scan_callback,
+        _lib_watcher_scan_callback, lib_share_nested_locations,
     )
     # Start library file watcher (watchdog-based, event-driven rescans)
     from .library_watcher import get_watcher as _get_lib_watcher
@@ -1089,6 +1089,10 @@ def create_app(auth_enabled=True, sso_enabled=False, force_sso=False):
         the app runs. Between those, the file watcher picks up changes live.
         The refresh button on the Library page still forces a scan on demand.
         """
+        try:
+            lib_share_nested_locations()
+        except Exception:   # must not keep the library from being read
+            logger.exception("[LibraryScan] Could not carry over who sees nested locations")
         targets = _lib_build_scan_targets()
         _lib_watcher.start(targets, _lib_watcher_scan_callback)
         lang_sep = os.environ.get("MEDIAFORGE_LANG_SEPARATION", "0") == "1"
@@ -1456,6 +1460,7 @@ def create_app(auth_enabled=True, sso_enabled=False, force_sso=False):
     from .routes.queue import register_queue_routes
     from .routes.push_notifications import register_push_notifications_routes
     from .routes.library import register_library_routes
+    from .routes.library_folders import register_library_folder_routes
     from .routes.comics import register_comic_routes
     from .routes.settings import register_settings_routes
     from .routes.integrations import register_integrations_routes
@@ -1492,6 +1497,7 @@ def create_app(auth_enabled=True, sso_enabled=False, force_sso=False):
     register_direct_link_routes(app)
     register_push_notifications_routes(app)
     register_library_routes(app)
+    register_library_folder_routes(app)
     register_comic_routes(app)
     register_settings_routes(app)
     register_integrations_routes(app)
@@ -1714,6 +1720,10 @@ def create_app(auth_enabled=True, sso_enabled=False, force_sso=False):
             "api_custom_paths_add",
             "api_custom_paths_update",
             "api_custom_paths_delete",
+            "api_library_folders",
+            "api_library_folders_browse",
+            "api_library_folders_save",
+            "api_library_comic_shelf",
             "api_autosync_create",
             "api_autosync_update",
             "api_autosync_delete",

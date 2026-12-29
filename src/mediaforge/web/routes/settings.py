@@ -36,9 +36,9 @@ from ..media_kinds import normalize_kinds
 from ..dns_patch import _DNS_PRESETS
 from ..dns_patch import _apply_dns_patch
 from .. import dns_patch
-from ...reading_sources import reading_source_for
+from ...reading_sources import language_label, languages_setting, reading_source_for, reading_sources, shown_languages
 from ..queue_worker import _validate_server_url
-from ..reading_library import holds_kind
+from ..reading_library import locations as _reading_locations
 from ..runtime_state import SYNC_ADAPTIVE_PAUSE_MAP
 from ..runtime_state import SYNC_ADAPTIVE_UNIT_MAP
 from ..runtime_state import SYNC_RETRY_MAP
@@ -173,6 +173,12 @@ def _home_sources_settings(sources_available):
         "enabled": {
             _s["id"]: ("1" if _s["enabled"] else "0")
             for _s in sources_available
+        },
+        # What the manga and book sources have and what of it is shown ([] = all).
+        "languages": {
+            _id: {"label": _source.label, "shown": shown_languages(_id),
+                  "offered": [{"code": _code, "label": language_label(_code)} for _code in _source.languages]}
+            for _id, _source in reading_sources().items()
         },
         "hide_disabled_in_search": get_setting("sources_hide_in_search", "0"),
     }
@@ -1451,6 +1457,8 @@ def register_settings_routes(app):
             # slug can never end up stored.
             set_setting("default_path_media_kinds",
                         _normalize_media_kinds(data["default_path_media_kinds"]))
+            from .library import lib_rescan
+            lib_rescan({"default"})
         if "web_console" in data:
             val = "1" if str(data["web_console"]).lower() in ("true", "1") else "0"
             set_setting("web_console", val)
@@ -1626,6 +1634,7 @@ def register_settings_routes(app):
             "home_section_order_megakino",
             "home_section_order_filmo", "home_section_order_nineanime", "home_section_order_aniwaves",
             *(("source_enabled_" + _sid) for _sid in _known_source_ids),
+            *map(languages_setting, reading_sources()),
             "source_show_new_aniworld", "source_show_popular_aniworld",
             "source_show_new_sto", "source_show_popular_sto",
             "source_show_new_filmo", "source_show_popular_filmo",
@@ -1664,6 +1673,13 @@ def register_settings_routes(app):
             if _k in data:
                 set_setting(_source_enabled_keys.get(_prov, _k),
                             "1" if str(data[_k]).lower() in ("true", "1") else "0")
+        for _prov, _source in reading_sources().items():
+            _k = languages_setting(_prov)
+            if _k in data:
+                _codes = data[_k]
+                if not isinstance(_codes, list) or not set(map(str, _codes)) <= set(_source.languages):
+                    return jsonify({"error": "Invalid %s" % _k}), 400
+                set_setting(_k, ",".join(_codes))
         for _prov in ("aniworld", "sto", "filmo", "nineanime", "aniwaves"):
             for _sec in ("new", "popular"):
                 _k = "source_show_" + _sec + "_" + _prov
@@ -1764,12 +1780,15 @@ def register_settings_routes(app):
         `fetch('/api/custom-paths')`, e.g. static/settings.js's
         `loadCustomPaths()`, static/app.js, static/autosync.js,
         static/queue.js, static/library_video.js, and static/seerr.js."""
-        paths = get_custom_paths()
+        # Every account reads this list; the folders inside a path are the
+        # business of the dialog that sets them (routes/library_folders.py).
+        paths = [{k: v for k, v in p.items() if k != "folder_kinds"} for p in get_custom_paths()]
         url = request.args.get("url", "")
         reading = reading_source_for(url)
         if reading:
             # Only folders in which the library would find a manga or a book.
-            paths = [p for p in paths if holds_kind(p["media_kinds"], reading.kind)]
+            fitting = {cp_id for cp_id, *_ in _reading_locations(reading.kind)}
+            paths = [p for p in paths if p["id"] in fitting]
         return jsonify(
             {
                 "paths": paths,
@@ -1812,6 +1831,25 @@ def register_settings_routes(app):
         path = (data.get("path") or "").strip()
         if not name or not path:
             return jsonify({"error": "name and path are required"}), 400
+        from pathlib import Path
+
+        from ..groups import share_scope
+        from .library import lib_is_location, lib_keys_around, lib_location_around, lib_rescan
+        base = Path.home() / Path(path).expanduser()
+        if data.get("existing"):
+            # The library dialog adds folders to read: one that is not there is
+            # a typing error, one that is a location already would be listed twice.
+            if not base.is_dir():
+                return jsonify({"error": "folder not found"}), 404
+            if lib_is_location(path):
+                return jsonify({"error": "already a location"}), 409
+        else:
+            # A folder for downloads may be new. The file watcher skips what is
+            # not there, and would miss the first download.
+            try:
+                base.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                logger.warning("[Settings] The folder %s could not be created: %s", base, exc)
         default_sites = _normalize_default_sites(data.get("default_sites"))
         # No key at all means "the client has no opinion": pass None so the
         # column default applies. Normalising a missing value would turn it
@@ -1822,8 +1860,14 @@ def register_settings_routes(app):
             if "media_kinds" in data
             else None
         )
+        around = lib_location_around(path)
         path_id = add_custom_path(name, path, default_sites,
                                   media_kinds=media_kinds)
+        if around:
+            # Its titles are no longer listed with the outer location.
+            share_scope(path_id, around)
+        # The ones around it as well: what lies in the new one is no longer theirs.
+        lib_rescan(lib_keys_around(path), restart_watcher=True)
         return jsonify({"ok": True, "id": path_id})
     @app.route("/api/custom-paths/<int:path_id>", methods=["PUT"])
     def api_custom_paths_update(path_id):
@@ -1856,14 +1900,21 @@ def register_settings_routes(app):
             default_sites=default_sites,
             media_kinds=media_kinds,
         )
+        if media_kinds is not None:
+            from .library import lib_rescan
+            lib_rescan({str(path_id)})
         return jsonify({"ok": True})
     @app.route("/api/custom-paths/<int:path_id>", methods=["DELETE"])
     def api_custom_paths_delete(path_id):
         """Serve DELETE /api/custom-paths/<path_id>: remove a custom download
         path by id. Called from static/settings.js's `deleteCustomPath()`."""
+        gone = next((p["path"] for p in get_custom_paths() if p["id"] == path_id), None)
         ok, err = remove_custom_path(path_id)
         if not ok:
             return jsonify({"error": err}), 409
+        if gone:
+            from .library import lib_keys_around, lib_rescan
+            lib_rescan(lib_keys_around(gone), restart_watcher=True)
         return jsonify({"ok": True})
     # ===== Language fallback groups (Downloads tab) =====
 

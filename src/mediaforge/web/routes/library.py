@@ -28,10 +28,16 @@ from ..media_kinds import ALL_SLUGS
 from ..media_kinds import DEFAULT_KINDS_CSV
 from ..media_kinds import KIND_BOOK
 from ..media_kinds import COMIC_SHELF_SLUGS
+from ..media_kinds import KIND_COMIC
+from ..media_kinds import KIND_MANGA
 from ..media_kinds import KIND_VIDEO
 from ..media_kinds import SCANNABLE_SLUGS
 from ..media_kinds import is_manga_only
 from ..media_kinds import parse_kinds
+from ..media_kinds import normalize_kinds
+from ..library_folders import FolderKinds
+from ..library_folders import dump_folders
+from ..library_folders import parse_folders
 from ..media_kinds import MEDIA_KINDS
 from ..media_kinds import get_kind_by_url
 from ..media_kinds import kinds_for_api
@@ -39,6 +45,8 @@ from ..db import invalidate_library_cache
 from ..db import prune_library_cache
 from ..db import set_library_cache
 from ..db import set_library_scanning
+from ..db import set_setting
+from ..db import update_custom_path
 from ..runtime_state import _move_jobs
 from ..runtime_state import _move_jobs_lock
 
@@ -422,7 +430,8 @@ def _lib_title_tree(folder):
     return direct, below
 
 
-def _lib_scan_base(base, old_cache_lookup=None, progress=None, only_folder=None, only_loose=False):
+def _lib_scan_base(base, old_cache_lookup=None, progress=None, only_folder=None, only_loose=False,
+                   folders=None):
     """Walk one library root and build its title/season/episode structure.
 
     Collects video files (top-level "loose movie" files plus per-title
@@ -437,12 +446,18 @@ def _lib_scan_base(base, old_cache_lookup=None, progress=None, only_folder=None,
       * only_folder -- read just that one title folder below `base`.
       * only_loose  -- read just the top-level "loose movie" files.
     Both skip everything else, so the caller must merge the result into the
-    existing cache instead of replacing it."""
+    existing cache instead of replacing it.
+
+    *folders* (library_folders.FolderKinds): only what belongs to the video
+    library is read."""
     from concurrent.futures import ThreadPoolExecutor
     lang_folder_set = set(_LIB_LANG_FOLDERS)
     titles = {}
     if not base.is_dir():
         return []
+
+    def has_videos(folder):
+        return folders is None or KIND_VIDEO in folders.of(folder)
 
     # Helper to check if a file NAME is one of a video. The is_file() half of
     # the question is _lib_regular_file_stat(), asked only for names that pass.
@@ -458,7 +473,7 @@ def _lib_scan_base(base, old_cache_lookup=None, progress=None, only_folder=None,
     # here. The lists keep the order the walks had, which is what the result's
     # order of titles, seasons and same-numbered episodes depends on.
     loose = []          # (path, stat) -- video files directly in base
-    folders = []        # (name, movies, episodes) per title folder
+    title_folders = []  # (name, movies, episodes) per title folder
     folder_paths = []
 
     # Zero-th pass candidates (skipped when only one title folder is wanted)
@@ -466,9 +481,10 @@ def _lib_scan_base(base, old_cache_lookup=None, progress=None, only_folder=None,
     if not only_folder:
         with os.scandir(base) as it:
             base_entries = list(it)
+    loose_wanted = has_videos(base)
     for entry in base_entries:
         f = base / entry.name
-        if is_video_name(entry.name):
+        if is_video_name(entry.name) and loose_wanted:
             st = _lib_regular_file_stat(f)
             if st is not None:
                 # Same question, same answer as the build pass below -- when
@@ -486,12 +502,12 @@ def _lib_scan_base(base, old_cache_lookup=None, progress=None, only_folder=None,
             is_dir = entry.is_dir()
         except OSError:
             is_dir = f.is_dir()
-        if is_dir and entry.name not in lang_folder_set:
+        if is_dir and entry.name not in lang_folder_set and has_videos(f):
             folder_paths.append(f)
     if only_folder:
         # Partial mode: just that one title folder below base.
         one = base / only_folder
-        if one.is_dir() and one.name not in lang_folder_set:
+        if one.is_dir() and one.name not in lang_folder_set and has_videos(one):
             folder_paths.append(one)
 
     # First and Second pass candidates
@@ -508,7 +524,7 @@ def _lib_scan_base(base, old_cache_lookup=None, progress=None, only_folder=None,
                 movies.append((f, st))
         episodes = []
         for f in below:
-            if not is_video_name(f.name):
+            if not is_video_name(f.name) or not has_videos(f.parent):
                 continue
             parsed = _lib_parse_episode(f.name, f.parent.name)
             if parsed is None:
@@ -516,10 +532,10 @@ def _lib_scan_base(base, old_cache_lookup=None, progress=None, only_folder=None,
             st = _lib_regular_file_stat(f)
             if st is not None:
                 episodes.append((f, st, parsed))
-        folders.append((folder.name, movies, episodes))
+        title_folders.append((folder.name, movies, episodes))
 
     all_videos = list(loose)
-    for _name, movies, episodes in folders:
+    for _name, movies, episodes in title_folders:
         all_videos.extend(movies)
         all_videos.extend((f, st) for f, st, _parsed in episodes)
 
@@ -680,7 +696,7 @@ def _lib_scan_base(base, old_cache_lookup=None, progress=None, only_folder=None,
             entry["is_movie"] = True
             entry["_added_at"] = max(entry.get("_added_at", 0), fmtime)
 
-    for name, movies, episodes in folders:
+    for name, movies, episodes in title_folders:
         if name not in titles:
             titles[name] = {"folder": name, "seasons": {}, "total_size": 0, "is_movie": False, "_added_at": 0}
         entry = titles[name]
@@ -819,14 +835,15 @@ def lib_iter_cached_titles(data):
     return out
 
 
-# Setting holding the media kinds of the DEFAULT download root. Custom paths
-# carry theirs in a column of their own; the default root has no custom_paths
-# row to hang one on, so it lives here.
+# Settings holding the media kinds of the DEFAULT download root, and those of
+# the folders inside it. Custom paths carry theirs in columns of their own; the
+# default root has no custom_paths row to hang them on, so they live here.
 _LIB_DEFAULT_KINDS_SETTING = "default_path_media_kinds"
+_LIB_DEFAULT_FOLDERS_SETTING = "default_path_folder_kinds"
 
 
-def _lib_kinds_map():
-    """{path_key: [media kind, ...]} for every configured scan target.
+def lib_folder_settings():
+    """{path_key: (own kinds, {folder: kinds})} for every configured scan target.
 
     Built in one pass on purpose. The obvious shape -- ask the DB per target --
     turns the scan loop and every /api/library request into N+1 queries, and
@@ -836,19 +853,87 @@ def _lib_kinds_map():
     from "Movies & Series" to "eBooks" in Settings has to take effect on the
     next page load, not only after the next rescan.
     """
-    out = {"default": parse_kinds(get_setting(_LIB_DEFAULT_KINDS_SETTING,
-                                              DEFAULT_KINDS_CSV))}
+    out = {"default": (parse_kinds(get_setting(_LIB_DEFAULT_KINDS_SETTING, DEFAULT_KINDS_CSV)),
+                       parse_folders(get_setting(_LIB_DEFAULT_FOLDERS_SETTING, "")))}
     for cp in get_custom_paths():
-        out[str(cp["id"])] = parse_kinds(cp.get("media_kinds"))
+        out[str(cp["id"])] = (parse_kinds(cp.get("media_kinds")), parse_folders(cp.get("folder_kinds")))
     return out
 
 
-def _lib_kinds_for(cp_id):
-    """The media kinds of a single scan target."""
-    if cp_id is None:
-        return parse_kinds(get_setting(_LIB_DEFAULT_KINDS_SETTING, DEFAULT_KINDS_CSV))
-    cp = get_custom_path_by_id(cp_id)
-    return parse_kinds((cp or {}).get("media_kinds"))
+def lib_save_folders(path_key, folders, own=None):
+    """Store the {folder: kinds} of one location, and its own kinds if given."""
+    kinds = None if own is None else normalize_kinds(own or "none")
+    if path_key != "default":
+        update_custom_path(int(path_key), media_kinds=kinds, folder_kinds=dump_folders(folders))
+        return
+    set_setting(_LIB_DEFAULT_FOLDERS_SETTING, dump_folders(folders))
+    if kinds is not None:
+        set_setting(_LIB_DEFAULT_KINDS_SETTING, kinds)
+
+
+def _lib_folder_moved(cp_id, old, new=None):
+    """The folder *old* of a location is called *new* now, or is gone: what was
+    set for it goes along."""
+    path_key = _lib_path_key(cp_id or None)
+    _own, folders = lib_folder_settings().get(path_key) or ((), {})
+    kept = {}
+    for folder, kinds in folders.items():
+        if folder != old and not folder.startswith(old + "/"):
+            kept[folder] = kinds
+        elif new:
+            kept[new + folder[len(old):]] = kinds
+    if kept != folders:
+        lib_save_folders(path_key, kept)
+
+
+def _lib_others_inside(cp_id, title):
+    """What lies in the folder *title* of a location and is not part of that
+    title: folders of other libraries and locations of their own. Whoever
+    deletes, moves or renames the title does not see them there."""
+    kinds = lib_folder_kinds()[_lib_path_key(cp_id or None)]
+    return [folder for folder in kinds.others(title, KIND_VIDEO) if kinds.path(folder).is_dir()]
+
+
+def _lib_others_error(folder, others):
+    from flask import session
+    from ..notifications import tr
+    names = ", ".join(name.rsplit("/", 1)[-1] for name in others)
+    return jsonify({"error": tr(
+        session.get("ui_language", "en"),
+        f"In „{folder}“ liegen auch Ordner, die nicht zu diesem Titel gehören: {names}. "
+        "Lege sie zuerst woanders hin oder ändere sie unter „Ordner festlegen“.",
+        f"“{folder}” also holds folders that are not part of this title: {names}. "
+        "Put them somewhere else first, or change them under “Choose folders”.")}), 409
+
+
+def _lib_kinds_map():
+    """{path_key: [media kind, ...]}: the libraries every location feeds, with
+    itself or with a folder inside it."""
+    return {key: FolderKinds("", own, folders).feeds()
+            for key, (own, folders) in lib_folder_settings().items()}
+
+
+def lib_folder_kinds(targets=None):
+    """{path_key: FolderKinds} of the given scan targets (default: all), each
+    without the locations that lie inside it."""
+    every = _lib_build_scan_targets()
+    settings = lib_folder_settings()
+    bases = {_lib_path_key(cp_id): base for cp_id, base in _lib_resolved_bases(every)}
+    out = {}
+    for _label, cp_id, base_path in every if targets is None else targets:
+        key = _lib_path_key(cp_id)
+        own, folders = settings.get(key) or (parse_kinds(None), {})
+        base = bases.get(key)
+        inner = [other.relative_to(base).parts for other in bases.values()
+                 if base and other != base and other.is_relative_to(base)]
+        out[key] = FolderKinds(base_path, own, folders, inner)
+    return out
+
+
+def lib_comic_rows(data, kind):
+    """The series of one cached location that are on the comic or manga shelf."""
+    # A scan from before folders had kinds: on every shelf its location feeds.
+    return [s for s in (data or {}).get("comics") or [] if kind in s.get("kinds", (kind,))]
 
 
 def lib_path_keys_for_kind(kind):
@@ -1024,7 +1109,7 @@ def _lib_title_folders_for(base, changed_paths):
     return folders, loose, outside
 
 
-def _lib_scan_title_folder(base, folder_name, old_cache_lookup=None, progress=None):
+def _lib_scan_title_folder(base, folder_name, old_cache_lookup=None, progress=None, folders=None):
     """Scan exactly one title folder and return its title dict, or None.
 
     Reuses `_lib_scan_base` against a throwaway root containing just that one
@@ -1035,7 +1120,8 @@ def _lib_scan_title_folder(base, folder_name, old_cache_lookup=None, progress=No
     target = Path(base) / folder_name
     if not target.is_dir():
         return None
-    titles = _lib_scan_base(Path(base), old_cache_lookup, progress, only_folder=folder_name)
+    titles = _lib_scan_base(Path(base), old_cache_lookup, progress, only_folder=folder_name,
+                            folders=folders)
     for t in titles:
         if t.get("folder") == folder_name:
             return t
@@ -1065,8 +1151,21 @@ def _lib_apply_partial(path_key, label, cp_id, base, changed_paths, lang_sep):
     # carries `books` over untouched. On a path the user has not assigned to
     # the video library there is nothing here to update, and merging a stale
     # title list back in would resurrect entries the last full scan cleared.
-    if KIND_VIDEO not in _lib_kinds_for(cp_id):
+    kinds = lib_folder_kinds([(label, cp_id, base)])[path_key]
+    feeds = kinds.feeds()
+    if KIND_VIDEO not in feeds:
         return False
+
+    # What lies in a location of its own, or in a folder of no library, changed
+    # nothing here.
+    def _is_ours(path):
+        try:
+            return bool(kinds.of(Path(path).parent))
+        except ValueError:
+            return True
+    changed_paths = [p for p in changed_paths or () if _is_ours(p)]
+    if not changed_paths:
+        return True
 
     # A changed book cannot be merged in incrementally: which files form one
     # book is decided across the WHOLE location at once (a new file may join a
@@ -1074,7 +1173,7 @@ def _lib_apply_partial(path_key, label, cp_id, base, changed_paths, lang_sep):
     # rescanning a single book folder. Falling back to the full scan is also no
     # more expensive here, because that scan does exactly one book pass either
     # way -- it just also refreshes the video side while it is at it.
-    if any(Path(p).suffix.lower() in BOOK_ALL_EXTS for p in (changed_paths or ())):
+    if any(Path(p).suffix.lower() in BOOK_ALL_EXTS for p in changed_paths):
         return False
     # The same holds for comics (series are grouped across the location too),
     # and for a book's sidecar files: a Calibre metadata edit only rewrites
@@ -1083,9 +1182,8 @@ def _lib_apply_partial(path_key, label, cp_id, base, changed_paths, lang_sep):
     # next full scan.
     if any(Path(p).suffix.lower() in COMIC_EXTS
            or Path(p).name.lower() in BOOK_SIDECAR_NAMES
-           for p in (changed_paths or ())):
-        kinds = _lib_kinds_for(cp_id)
-        if KIND_BOOK in kinds or any(k in kinds for k in COMIC_SHELF_SLUGS):
+           for p in changed_paths):
+        if KIND_BOOK in feeds or any(k in feeds for k in COMIC_SHELF_SLUGS):
             return False
 
     cache = get_all_library_cache().get(path_key) or {}
@@ -1124,7 +1222,7 @@ def _lib_apply_partial(path_key, label, cp_id, base, changed_paths, lang_sep):
     touched = 0
 
     for folder_name in sorted(f for f in folders if f is not None):
-        fresh = _lib_scan_title_folder(base, folder_name, old_cache_lookup, progress)
+        fresh = _lib_scan_title_folder(base, folder_name, old_cache_lookup, progress, kinds)
         if fresh is None:
             by_folder.pop(folder_name, None)      # folder gone -> drop the title
         else:
@@ -1133,7 +1231,8 @@ def _lib_apply_partial(path_key, label, cp_id, base, changed_paths, lang_sep):
 
     if None in folders:
         # Re-read the loose top-level files and replace exactly those titles.
-        loose_titles = _lib_scan_base(Path(base), old_cache_lookup, progress, only_loose=True)
+        loose_titles = _lib_scan_base(Path(base), old_cache_lookup, progress, only_loose=True,
+                                      folders=kinds)
         loose_names = {t["folder"] for t in loose_titles}
         for name, t in list(by_folder.items()):
             # A loose title is a single movie file; drop the stale ones whose
@@ -1183,7 +1282,7 @@ def _lib_build_scan_targets():
     return targets
 
 
-def _lib_scan_books_safe(base_path, label):
+def _lib_scan_books_safe(base_path, label, folders=None):
     """Run the book pass for one location, swallowing its failures.
 
     Deliberately isolated from the video scan: eBook indexing is the newer and
@@ -1192,13 +1291,13 @@ def _lib_scan_books_safe(base_path, label):
     somewhere inside it.
     """
     try:
-        return scan_books(base_path)
+        return scan_books(base_path, folders)
     except Exception:
         logger.exception("[LibraryScan] Book scan of %s (%s) failed", base_path, label)
         return []
 
 
-def _lib_scan_comics_safe(base_path, label, previous=None, manga=False):
+def _lib_scan_comics_safe(base_path, label, previous=None, folders=None):
     """Run the comic pass for one location, swallowing its failures.
 
     Same isolation as the book pass and for the same reason: a single
@@ -1210,7 +1309,7 @@ def _lib_scan_comics_safe(base_path, label, previous=None, manga=False):
     scan_comics() to take unchanged files over from.
     """
     try:
-        return scan_comics(base_path, previous=previous, manga=manga)
+        return scan_comics(base_path, previous=previous, folders=folders)
     except Exception:
         logger.exception("[LibraryScan] Comic scan of %s (%s) failed", base_path, label)
         return []
@@ -1400,7 +1499,7 @@ def _lib_queue_comic_covers(series_list):
         logger.debug("[Comics] Could not queue cover preparation", exc_info=True)
 
 
-def _lib_do_scan(targets, lang_sep):
+def _lib_do_scan(targets, lang_sep, wait=False):
     """Perform a full scan and store results in the cache. Runs in background thread.
 
     Serialised by `_lib_scan_lock`. That lock existed but was never acquired,
@@ -1413,15 +1512,17 @@ def _lib_do_scan(targets, lang_sep):
     A scan that arrives while another is running is *skipped*, not queued: it
     would have produced the same result as the one already in flight, and
     queueing them is how a burst of watcher events turns into a scan backlog
-    that never drains.
+    that never drains. *wait*: queue it all the same, because the settings it
+    reads have just changed (see lib_rescan()). *targets* may be a function, it
+    is asked when the scan begins.
     """
     from pathlib import Path
 
-    if not _lib_scan_lock.acquire(blocking=False):
+    if not _lib_scan_lock.acquire(blocking=wait):
         logger.info("[LibraryScan] A scan is already running — skipping this request")
         return
     try:
-        _lib_do_scan_locked(targets, lang_sep)
+        _lib_do_scan_locked(targets() if callable(targets) else targets, lang_sep)
     except Exception as exc:
         # Reported here rather than inside the locked body so a crash anywhere
         # in the scan reaches the Operations view instead of leaving the worker
@@ -1454,8 +1555,7 @@ def _lib_do_scan_locked(targets, lang_sep):
     old_cache_lookup = {}
     # path_key -> the comic rows of the last scan, which scan_comics() takes
     # unchanged files over from. Only rows of the current scanner version:
-    # older ones do not say whether their ComicInfo.xml was ever read. Stored
-    # with the location's kinds at that time: manga rows are read differently.
+    # older ones do not say whether their ComicInfo.xml was ever read.
     old_comics = {}
     try:
         cache = get_all_library_cache()
@@ -1464,7 +1564,11 @@ def _lib_do_scan_locked(targets, lang_sep):
                 data = entry["data"]
                 if (isinstance(data, dict) and data.get("comics")
                         and data.get("comics_version") == COMICS_FORMAT_VERSION):
-                    old_comics[pk] = (is_manga_only(data.get("media_kinds")), data["comics"])
+                    for series in data["comics"]:
+                        # From before folders had kinds: the location's decided.
+                        series.setdefault("kinds", ["manga" if is_manga_only(data.get("media_kinds"))
+                                                    else "comic"])
+                    old_comics[pk] = data["comics"]
                 t_list = []
                 if data.get("titles"):
                     t_list.extend(data["titles"])
@@ -1494,16 +1598,15 @@ def _lib_do_scan_locked(targets, lang_sep):
     # book-only path must not pay for the ffprobe pass -- which is the whole
     # point of the setting, since those two passes are the expensive half of a
     # scan on a large library.
-    kinds_map = _lib_kinds_map()
+    folder_kinds = lib_folder_kinds(targets)
 
     for (label, cp_id, base_path) in targets:
         path_key = "default" if cp_id is None else str(cp_id)
-        kinds = kinds_map.get(path_key) or parse_kinds(None)
+        folders = folder_kinds[path_key]
+        kinds = folders.feeds()
         want_video = KIND_VIDEO in kinds
         want_books = KIND_BOOK in kinds
         want_comics = any(k in kinds for k in COMIC_SHELF_SLUGS)
-        manga_only = is_manga_only(kinds)
-        was_manga_only, old_rows = old_comics.get(path_key, (manga_only, None))
 
         # An unreachable location must not overwrite its cache with "empty".
         # _lib_scan_base() returns [] for a path it cannot read, and caching
@@ -1540,20 +1643,21 @@ def _lib_do_scan_locked(targets, lang_sep):
             # of them is at best a wrong number and at worst a destroyed file.
             # Language separation does not apply: a book has no dub track, so
             # the same list is stored for both shapes.
-            loc_books = _lib_scan_books_safe(base_path, label) if want_books else []
-            loc_comics = (_lib_scan_comics_safe(
-                              base_path, label,
-                              old_rows if was_manga_only == manga_only else None,
-                              manga=manga_only)
+            loc_books = _lib_scan_books_safe(base_path, label, folders) if want_books else []
+            loc_comics = (_lib_scan_comics_safe(base_path, label, old_comics.get(path_key), folders)
                           if want_comics else [])
             if loc_books:
                 _lib_queue_book_covers(loc_books)
             if loc_comics:
                 _lib_queue_comic_covers(loc_comics)
+                if any(issue.get("meta_pending") for series in loc_comics for issue in series["issues"]):
+                    # Which shelf it belongs on may be in the part not read yet.
+                    progress["probe_incomplete"] = True
             if lang_sep and want_video:
                 loc_lang_folders = []
                 for lf in _LIB_LANG_FOLDERS:
-                    lf_titles = _lib_scan_base(base_path / lf, old_cache_lookup, progress)
+                    lf_titles = _lib_scan_base(base_path / lf, old_cache_lookup, progress,
+                                               folders=folders)
                     if lf_titles:
                         loc_lang_folders.append({"name": lf, "titles": lf_titles})
                 found_here = (sum(len(lf["titles"]) for lf in loc_lang_folders)
@@ -1565,7 +1669,7 @@ def _lib_do_scan_locked(targets, lang_sep):
                     "comics": loc_comics, "comics_version": COMICS_FORMAT_VERSION,
                 })
             else:
-                loc_titles = (_lib_scan_base(base_path, old_cache_lookup, progress)
+                loc_titles = (_lib_scan_base(base_path, old_cache_lookup, progress, folders=folders)
                               if want_video else [])
                 found_here = len(loc_titles) + len(loc_books) + len(loc_comics)
                 set_library_cache(path_key, {
@@ -1630,6 +1734,87 @@ def _lib_trigger_scan_async(targets, lang_sep):
     import threading
     t = threading.Thread(target=_lib_do_scan, args=(targets, lang_sep), daemon=True)
     t.start()
+
+
+# What lib_rescan() was asked for and what no scan has begun with yet.
+_rescan_lock = threading.Lock()
+_rescan_due = {"keys": set(), "watcher": False, "waiting": False}
+
+
+def lib_rescan(path_keys, restart_watcher=False):
+    """Read these locations again in the background because their settings
+    changed. *restart_watcher*: a location was added or removed. While a scan
+    is running all calls come together in the one that follows it."""
+    for _label, cp_id, _base in _lib_build_scan_targets():
+        if _lib_path_key(cp_id) in path_keys:
+            # Before the answer goes out: the page starts to poll because of it.
+            set_library_scanning(_lib_path_key(cp_id), True)
+    with _rescan_lock:
+        _rescan_due["keys"].update(path_keys)
+        _rescan_due["watcher"] |= restart_watcher
+        if _rescan_due["waiting"]:
+            return
+        _rescan_due["waiting"] = True
+    lang_sep = os.environ.get("MEDIAFORGE_LANG_SEPARATION", "0") == "1"
+    threading.Thread(target=_lib_do_scan, args=(_lib_take_rescan, lang_sep, True),
+                     daemon=True, name="library-rescan").start()
+
+
+def _lib_take_rescan():
+    """The scan targets lib_rescan() has collected."""
+    with _rescan_lock:
+        keys, restart = _rescan_due["keys"], _rescan_due["watcher"]
+        _rescan_due.update(keys=set(), watcher=False, waiting=False)
+    targets = _lib_build_scan_targets()
+    if restart and _get_lib_watcher().active:
+        try:
+            _get_lib_watcher().restart(targets, _lib_watcher_scan_callback)
+        except Exception:
+            # Out of inotify watches, for example. Reading goes on without it.
+            logger.exception("[LibraryScan] The file watcher could not be restarted")
+    return [t for t in targets if _lib_path_key(t[1]) in keys]
+
+
+def _lib_resolve_location(path):
+    """A path that is written like the path of a location, resolved."""
+    from pathlib import Path as _P
+    return (_P.home() / _P(path).expanduser()).resolve()
+
+
+def lib_keys_around(path):
+    """The path_keys of the locations at, above and below *path*."""
+    path = _lib_resolve_location(path)
+    return {_lib_path_key(cp_id) for cp_id, base in _lib_resolved_bases(_lib_build_scan_targets())
+            if path.is_relative_to(base) or base.is_relative_to(path)}
+
+
+def lib_location_around(path):
+    """The path_key of the innermost location that *path* lies in, or None."""
+    path = _lib_resolve_location(path)
+    around = [(len(base.parts), _lib_path_key(cp_id))
+              for cp_id, base in _lib_resolved_bases(_lib_build_scan_targets())
+              if base != path and path.is_relative_to(base)]
+    return max(around)[1] if around else None
+
+
+def lib_share_nested_locations():
+    """Once, after the update that ended listing a location inside another one
+    twice: groups go on seeing what they saw through the outer one."""
+    from ..groups import share_scope
+    if get_setting("nested_locations_shared"):
+        return
+    # From the outside in: each one passes on what it got itself.
+    for cp_id, base in sorted(_lib_resolved_bases(_lib_build_scan_targets()), key=lambda at: len(at[1].parts)):
+        around = lib_location_around(base)
+        if around:
+            share_scope(_lib_path_key(cp_id), around)
+    set_setting("nested_locations_shared", "1")
+
+
+def lib_is_location(path):
+    """True if *path* is the download folder or a custom path already."""
+    path = _lib_resolve_location(path)
+    return any(base == path for _cp_id, base in _lib_resolved_bases(_lib_build_scan_targets()))
 
 
 def _get_lib_watcher():
@@ -1707,14 +1892,18 @@ def _lib_resolved_bases(targets):
     return bases
 
 
-def lib_in_manga_only_location(resolved):
-    """True if *resolved* lies in a location that feeds the manga shelf and not
+def lib_in_manga_only_folder(resolved):
+    """True if *resolved* lies in a folder that feeds the manga shelf and not
     the comic shelf. Locations can nest; the innermost one decides."""
-    inside = [(len(base.parts), cp_id)
+    inside = [(len(base.parts), base, cp_id)
               for cp_id, base in _lib_resolved_bases(_lib_build_scan_targets())
               if resolved.is_relative_to(base)]
-    return bool(inside) and is_manga_only(
-        _lib_kinds_for(max(inside, key=lambda entry: entry[0])[1]))
+    if not inside:
+        return False
+    _depth, base, cp_id = max(inside, key=lambda entry: entry[0])
+    own, folders = lib_folder_settings().get(_lib_path_key(cp_id)) or ((), {})
+    kinds = FolderKinds(base, own, folders).of(resolved.parent)
+    return KIND_MANGA in kinds and KIND_COMIC not in kinds
 
 
 def _lib_invalidate_paths(*paths):
@@ -1856,8 +2045,9 @@ def _lib_rmtree_collect(path):
     return leftovers
 
 
-def _lib_move_worker(job_id, src, dst):
-    """Background thread: copy src→dst with progress tracking, then delete src."""
+def _lib_move_worker(job_id, src, dst, moved=lambda: None):
+    """Background thread: copy src→dst with progress tracking, then delete src.
+    *moved* is called once nothing is left at *src*."""
     import os
     import shutil
     from pathlib import Path
@@ -1880,6 +2070,8 @@ def _lib_move_worker(job_id, src, dst):
             except OSError:
                 pass
             else:
+                copy_complete = True
+                moved()
                 _lib_invalidate_paths(src, dst)
                 with _move_jobs_lock:
                     job["status"] = "done"
@@ -1939,6 +2131,8 @@ def _lib_move_worker(job_id, src, dst):
         if leftovers:
             logger.warning("[LibMove] Move job %s: copied, but %d item(s) could not be "
                            "removed from the source", job_id, len(leftovers))
+        else:
+            moved()
         _lib_invalidate_paths(src, dst)
         with _move_jobs_lock:
             job["status"] = "done"
@@ -2062,7 +2256,7 @@ def _lib_overview_counts():
             # A comic tile counts series first and issues second, the way the
             # shelf is grouped -- "12 series" is what a reader recognises,
             # "1,480 issues" is the detail under it.
-            for series in data.get("comics") or []:
+            for series in lib_comic_rows(data, kind):
                 shelf["primary"] += 1
                 shelf["secondary"] += int(series.get("issue_count") or 0)
                 shelf["size"] += int(series.get("total_size") or 0)
@@ -2328,7 +2522,8 @@ def register_library_routes(app):
                             books=[], comics=[])
             if kind == KIND_BOOK:
                 return dict(data, titles=None, lang_folders=None, comics=[])
-            return dict(data, titles=None, lang_folders=None, books=[])
+            return dict(data, titles=None, lang_folders=None, books=[],
+                        comics=lib_comic_rows(data, kind))
 
         for (label, cp_id, base_path) in targets:
             path_key = "default" if cp_id is None else str(cp_id)
@@ -2365,8 +2560,9 @@ def register_library_routes(app):
                     if kind in COMIC_SHELF_SLUGS:
                         # Before the covers: this corrects what the shelf shows
                         # about rows it is about to render.
-                        _lib_refresh_comic_conversion_state(data.get("comics") or [])
-                        _lib_queue_comic_covers(data.get("comics") or [])
+                        rows = lib_comic_rows(data, kind)
+                        _lib_refresh_comic_conversion_state(rows)
+                        _lib_queue_comic_covers(rows)
                     locations.append(_slim(data))
             else:
                 # Never scanned yet — trigger once
@@ -2753,6 +2949,11 @@ def register_library_routes(app):
         else:
             bases = [dl_base]
 
+        titles = {base: (base / folder).relative_to(dl_base).as_posix() for base in bases}
+        others = {base: _lib_others_inside(custom_path_id, title) for base, title in titles.items()}
+        if season is None and episode is None and any(others.values()):
+            return _lib_others_error(folder, sum(others.values(), []))
+
         deleted = 0
         for base in bases:
             # Must be a title folder of this base, not the base itself
@@ -2785,8 +2986,9 @@ def register_library_routes(app):
                     return parsed[0] == season_num and (
                         episode_num is None or parsed[1] == episode_num)
 
+                not_its = [dl_base / name for name in others[base]]
                 for f in list(title_path.rglob("*")):
-                    if f.is_file() and _matches(f):
+                    if f.is_file() and _matches(f) and not any(map(f.is_relative_to, not_its)):
                         try:
                             f.unlink()
                             deleted += 1
@@ -2797,7 +2999,7 @@ def register_library_routes(app):
                 for dirpath in sorted(
                     title_path.rglob("*"), key=lambda p: len(p.parts), reverse=True
                 ):
-                    if dirpath.is_dir():
+                    if dirpath.is_dir() and not any(map(dirpath.is_relative_to, not_its)):
                         try:
                             dirpath.rmdir()  # only succeeds if empty
                         except OSError:
@@ -2810,6 +3012,10 @@ def register_library_routes(app):
 
         if deleted == 0:
             return jsonify({"error": "Nothing found to delete"}), 404
+        if season is None and episode is None:
+            for base, title in titles.items():
+                if not (base / folder).exists():
+                    _lib_folder_moved(custom_path_id, title)
         _lib_invalidate_paths(dl_base)
         return jsonify({"ok": True, "deleted": deleted})
     @app.route("/api/library/media_info", methods=["POST"])
@@ -3061,7 +3267,14 @@ def register_library_routes(app):
             dst = title_path.parent / new_name
             if dst.exists():
                 return jsonify({"error": "Target name already exists"}), 409
+            prefix = lang_folder + "/" if lang_sep and lang_folder else ""
+            inner = lib_folder_kinds()[_lib_path_key(custom_path_id or None)].inner
+            # What is set for folders goes along, a location would lose its path.
+            others = [name for name in _lib_others_inside(custom_path_id, prefix + folder) if name in inner]
+            if others:
+                return _lib_others_error(folder, others)
             title_path.rename(dst)
+            _lib_folder_moved(custom_path_id, prefix + folder, prefix + new_name)
 
         _lib_invalidate_paths(title_path, dst)
         return jsonify({"ok": True})
@@ -3121,6 +3334,10 @@ def register_library_routes(app):
                 if (dst / lf.name).exists():
                     return jsonify({"error": "Ziel existiert bereits am Speicherort"}), 409
         else:
+            title = (lang_folder + "/" if lang_sep and lang_folder else "") + folder
+            others = _lib_others_inside(from_cp_id, title)
+            if others:
+                return _lib_others_error(folder, others)
             dst = to_base / folder
             if dst.resolve() == src.resolve():
                 return jsonify({"error": "Quelle und Ziel sind identisch"}), 400
@@ -3150,7 +3367,8 @@ def register_library_routes(app):
                 daemon=True,
             )
         else:
-            t = threading.Thread(target=_lib_move_worker, args=(job_id, str(src), str(dst)), daemon=True)
+            t = threading.Thread(target=_lib_move_worker, daemon=True, args=(
+                job_id, str(src), str(dst), lambda: _lib_folder_moved(from_cp_id, title)))
         t.start()
         return jsonify({"job_id": job_id})
     @app.route("/api/library/move_status/<job_id>")

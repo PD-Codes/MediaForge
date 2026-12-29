@@ -693,6 +693,9 @@
 }
 
 #readingResumeBtn[hidden] { display: none; }
+.season-note { padding: 14px 4px; color: var(--text-secondary); font-size: 0.88rem; }
+.is-unavailable .controls, .is-unavailable .select-all-label,
+.is-unavailable #autoSyncConfigBtn, .is-unavailable #modalActions { display: none !important; }
 
 .ep-langs {
   display: flex;

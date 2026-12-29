@@ -3,6 +3,18 @@
    Eigenständige, responsive und mobil-taugliche Styles.
    ========================================================================== */
 
+/* One manga or book source and the languages to show of it. */
+.source-languages {
+  display: grid;
+  grid-template-columns: 9rem minmax(0, 1fr);
+  align-items: center;
+  gap: 8px 12px;
+  padding: 12px 22px;
+  color: var(--text-primary);
+  font-size: 0.9rem;
+}
+@media (max-width: 640px) { .source-languages { grid-template-columns: minmax(0, 1fr); } }
+
 .source-order-list {
   display: flex;
   flex-direction: column;

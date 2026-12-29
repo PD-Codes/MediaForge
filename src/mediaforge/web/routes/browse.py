@@ -8,6 +8,7 @@ from ...home_feed import FEED_ROWS
 from ...home_feed import FEED_TYPES
 from ...home_feed import READING_FEED_TYPES
 from ...home_feed import iter_home_feed_sources
+from ...reading_sources import shown_languages
 from ...providers import resolve_provider
 from ...search import fetch_hanime_new
 from ...search import fetch_hanime_trending
@@ -535,11 +536,18 @@ def downloaded_folder_names(scope=None) -> list:
         scan_roots = [(root, cp_id) for root, cp_id in scan_roots
                       if lib_scope_allows(cp_id, scope)]
 
+    from ..media_kinds import KIND_VIDEO
+    from .library import lib_folder_kinds
+    kinds = lib_folder_kinds()
     folders = set()
-    for root, _cp_id in scan_roots:
+    for root, cp_id in scan_roots:
+        given = kinds["default" if cp_id is None else str(cp_id)]
         bases = [root / lf for lf in LANG_FOLDERS] if lang_sep else [root]
         for base in bases:
-            folders.update(_subfolder_names(base))
+            # The folder of a manga says nothing about the anime of that name.
+            folders.update(name for name in _subfolder_names(base)
+                           if KIND_VIDEO in (given.of(given.base / base.relative_to(root) / name)
+                                             or (KIND_VIDEO,)))
     return sorted(folders)
 
 
@@ -1105,14 +1113,14 @@ def reading_shelf(kind, scope=None):
     for KIND_BOOK, series dicts (with their issues) for KIND_COMIC/KIND_MANGA."""
     from ..db import get_all_library_cache_shared
     from ..groups import scope_allows
-    from .library import lib_current_scope, lib_path_keys_for_kind
+    from .library import lib_comic_rows, lib_current_scope, lib_path_keys_for_kind
     active = lib_path_keys_for_kind(kind)
     scope = lib_current_scope() if scope is None else scope
-    field = "books" if kind == KIND_BOOK else "comics"
     out = []
     for path_key, entry in (get_all_library_cache_shared() or {}).items():
         if path_key in active and scope_allows(scope, path_key):
-            out.extend((entry.get("data") or {}).get(field) or [])
+            data = entry.get("data") or {}
+            out.extend(data.get("books") or [] if kind == KIND_BOOK else lib_comic_rows(data, kind))
     return out
 
 
@@ -1416,9 +1424,11 @@ def register_browse_routes(app):
                                   # A module knows its own catalogue; the core
                                   # cannot guess it.
                                   "english_only": False})
+            # Another choice of languages is another row, not a stale one.
+            languages = "".join("_" + code for code in shown_languages(sid))
             for row, fn in src["fetchers"].items():
                 entries.append((sid, row, src["media_type"],
-                                "tp_%s_%s" % (sid, row), fn))
+                                "tp_%s_%s%s" % (sid, row, languages), fn))
         # Module sources without feed fetchers: visible as a filter chip and a
         # Sources-card row, just with nothing to contribute yet. Their types
         # come from what the module declared to register_search_source(), so

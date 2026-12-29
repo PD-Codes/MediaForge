@@ -25,6 +25,7 @@ from ..comics import archive
 from ..comics import comicinfo
 from ..comics import convert
 from ..comics import covers
+from ..media_kinds import KIND_COMIC, KIND_MANGA
 from ..media_types import COMIC_EXTS
 from ...logger import get_logger
 
@@ -81,23 +82,25 @@ def _index_drop(key):
 _STRIP_FORMATS = frozenset({"web comic", "webcomic", "webtoon", "long strip"})
 
 
-def _reading_hints(source, source_fmt):
-    """What the file's ComicInfo.xml says about reading it: ``(rtl, strip)``,
-    with rtl None when it does not say."""
+def _reading_hints(source, source_fmt, pages):
+    """What the reader starts with: ``(rtl, strip, sizes)``. The first two are
+    the ComicInfo.xml's word, rtl is None when it does not say; sizes see
+    archive.page_sizes()."""
     info = comicinfo.read(source, source_fmt)
     rtl = bool(info.get("rtl")) if "manga" in info else None
-    return rtl, info.get("format", "").lower() in _STRIP_FORMATS
+    strip = info.get("format", "").lower() in _STRIP_FORMATS
+    return rtl, strip, archive.page_sizes(source, pages, source_fmt)
 
 
 def _pages_answer(path, fmt, pages, hints):
-    """The /pages body of a readable comic. The location's half of `rtl` is
+    """The /pages body of a readable comic. The folder's half of `rtl` is
     looked up per request: the assignment can change while the file does not."""
-    from .library import lib_in_manga_only_location
-    rtl, strip = hints
+    from .library import lib_in_manga_only_folder
+    rtl, strip, sizes = hints
     if rtl is None:
-        rtl = lib_in_manga_only_location(path)
+        rtl = lib_in_manga_only_folder(path)
     return jsonify({"ok": True, "readable": True, "format": fmt,
-                    "count": len(pages), "pages": pages,
+                    "count": len(pages), "pages": pages, "sizes": sizes,
                     "rtl": rtl, "strip": strip})
 
 
@@ -162,7 +165,8 @@ def register_comic_routes(app):
 
         Returns member names rather than URLs so the reader can address pages
         by index and does not have to round-trip a name it never needs.
-        `rtl` and `strip` are the reading direction and layout to start with.
+        `rtl` and `strip` are the reading direction and layout to start with,
+        `sizes` is [width, height] per page, null where it is not known.
 
         Called from static/reader.js's comic engine.
         """
@@ -208,7 +212,7 @@ def register_comic_routes(app):
         if not pages:
             return jsonify({"ok": False, "readable": False, "format": fmt,
                             "reason": "no_pages", "count": 0, "pages": []})
-        hints = _reading_hints(source, source_fmt)
+        hints = _reading_hints(source, source_fmt, pages)
         _index_put(key, (fmt, source, source_fmt, pages, hints))
         return _pages_answer(path, fmt, pages, hints)
 
@@ -245,7 +249,7 @@ def register_comic_routes(app):
                 pages = archive.list_pages(source, source_fmt)
                 if pages:
                     _index_put(key, (fmt, source, source_fmt, pages,
-                                     _reading_hints(source, source_fmt)))
+                                     _reading_hints(source, source_fmt, pages)))
             if index < 0 or index >= len(pages):
                 return jsonify({"error": "page out of range"}), 404
 
@@ -275,6 +279,38 @@ def register_comic_routes(app):
         if etag is not None:
             response.set_etag(etag)
         return response
+
+    @app.route("/api/library/comic/chapters")
+    def api_comic_chapters():
+        """The series of one comic in reading order, on the manga shelf only the
+        chapters in its language. GET /api/library/comic/chapters?path=…
+
+        What comes before and after the comic on screen; called from
+        static/reader.js."""
+        from .browse import reading_shelf
+        if _resolve() is None:
+            return jsonify({"error": "not found"}), 404
+        path = request.args["path"]
+        for kind in (KIND_MANGA, KIND_COMIC):
+            for series in reading_shelf(kind):
+                issues = series.get("issues") or []
+                own = next((issue for issue in issues if issue["path"] == path), None)
+                if own is None:
+                    continue
+                if kind == KIND_MANGA:
+                    # Downloads name every language but English in the file.
+                    issues = [issue for issue in issues if (issue.get("language") or "en").lower()
+                              == (own.get("language") or "en").lower()]
+                name = series.get("series") or ""
+                chapters = []
+                for issue in issues:
+                    number = "#" + issue["number"] if issue.get("number") else ""
+                    chapters.append({
+                        "path": issue["path"], "ext": issue.get("ext") or "cbz", "key": issue.get("key") or "",
+                        "title": " ".join(part for part in (name, number) if part),
+                        "label": " ".join(part for part in (number, issue.get("title")) if part) or issue["file"]})
+                return jsonify({"chapters": chapters})
+        return jsonify({"chapters": []})
 
     @app.route("/api/library/comic/cover")
     def api_comic_cover():

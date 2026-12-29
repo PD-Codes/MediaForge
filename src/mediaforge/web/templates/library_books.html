@@ -31,6 +31,12 @@
 
       <div class="mf-toolbar-gap"></div>
 
+      {% if not auth_enabled or (current_user and current_user.role == 'admin') %}
+      <button type="button" class="btn btn-secondary btn-sm lf-open" data-library-folders="book" title="{{ _('Choose folders') }}" aria-label="{{ _('Choose folders') }}">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M3 6a2 2 0 012-2h4l2 3h8a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2z"/></svg>
+        <span>{{ _('Choose folders') }}</span>
+      </button>
+      {% endif %}
       <button class="mf-icon-btn" id="libRefreshBtn" onclick="libLoad(true)" title="{{ _('Refresh') }}" aria-label="{{ _('Refresh') }}">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/>
@@ -108,6 +114,7 @@
   </div>
 </div>
 
+{% include "_library_folders.html" %}
 {% endblock %}
 {% block scripts %}
 <script>

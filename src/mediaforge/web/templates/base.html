@@ -2077,7 +2077,7 @@
         <div id="readerPdf" tabindex="-1" hidden></div>
         {# The comic stage. Filled entirely from reader.js -- one or two <img>
            elements that are reused across page turns, or the strip. #}
-        <div id="readerComic" hidden data-fit="height"></div>
+        <div id="readerComic" hidden></div>
         <button type="button" class="mfr-tap mfr-tap--next" id="readerNext"
                 aria-label="{{ _('Next page') }}"></button>
 
@@ -2093,7 +2093,7 @@
       <div class="mfr-toc" id="readerToc" role="region" aria-label="{{ _('Contents and bookmarks') }}" hidden>
         <div class="mfr-toc-head">
           <div class="mfr-tabs" id="readerTabs">
-            <button type="button" data-tab="toc" data-reader-epub-only>{{ _('Contents') }}</button>
+            <button type="button" data-tab="toc" id="readerTabToc">{{ _('Contents') }}</button>
             <button type="button" data-tab="marks">{{ _('Bookmarks') }}</button>
             <button type="button" data-tab="notes" data-reader-epub-only>{{ _('Highlights') }}</button>
             <button type="button" data-tab="search" data-reader-text-only>{{ _('Search') }}</button>
@@ -2178,7 +2178,7 @@
             <button type="button" data-comic-cover="paired">{{ _('Paired') }}</button>
           </div>
         </div>
-        <div class="mfr-sheet-row" data-reader-comic-only hidden>
+        <div class="mfr-sheet-row" id="readerComicZoomRow" hidden>
           <span class="mfr-sheet-label">{{ _('Zoom') }}</span>
           <div class="mfr-seg" id="readerComicZoom">
             <button type="button" data-comic-zoom="-10" aria-label="{{ _('Zoom out') }}">&minus;</button>
@@ -2192,6 +2192,22 @@
             <button type="button" data-comic-fit="width">{{ _('Width') }}</button>
             <button type="button" data-comic-fit="height">{{ _('Height') }}</button>
             <button type="button" data-comic-fit="native" title="{{ _('Original size') }}">{{ pgettext('reader fit', 'Original') }}</button>
+          </div>
+        </div>
+        <div class="mfr-sheet-row" id="readerStripRow" hidden>
+          <span class="mfr-sheet-label">{{ _('Width') }}</span>
+          <div class="mfr-seg">
+            <button type="button" data-strip-width="-1" aria-label="{{ _('Narrower') }}">&minus;</button>
+            <button type="button" data-strip-width="reset">100%</button>
+            <button type="button" data-strip-width="1" aria-label="{{ _('Wider') }}">+</button>
+          </div>
+        </div>
+        <div class="mfr-sheet-row" id="readerPaceRow" hidden>
+          <span class="mfr-sheet-label">{{ _('Auto-scroll') }}</span>
+          <div class="mfr-seg" id="readerPace">
+            <button type="button" data-pace="-1" aria-label="{{ _('Slower') }}">&minus;</button>
+            <output id="readerPaceLabel" aria-label="{{ _('Speed') }}">3</output>
+            <button type="button" data-pace="1" aria-label="{{ _('Faster') }}">+</button>
           </div>
         </div>
         <div class="mfr-sheet-row" data-reader-epub-only>
@@ -2276,6 +2292,11 @@
 
       <div class="mfr-foot">
         <output class="mfr-seek-label" id="readerSeekLabel" hidden></output>
+        <button type="button" class="mfr-btn mfr-btn--icon" id="readerPrevChapter"
+                aria-label="{{ _('Previous chapter') }}" hidden>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+               stroke-linecap="round" stroke-linejoin="round"><path d="M19 5l-10 7 10 7z"/><path d="M5 5v14"/></svg>
+        </button>
         <button type="button" class="mfr-btn mfr-btn--icon" id="readerPrevBtn"
                 aria-label="{{ _('Previous page') }}">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
@@ -2285,6 +2306,11 @@
                 aria-label="{{ _('Next page') }}">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
                stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg>
+        </button>
+        <button type="button" class="mfr-btn mfr-btn--icon" id="readerNextChapter"
+                aria-label="{{ _('Next chapter') }}" hidden>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+               stroke-linecap="round" stroke-linejoin="round"><path d="M5 5l10 7-10 7z"/><path d="M19 5v14"/></svg>
         </button>
         <span class="mfr-chapter" id="readerChapter"></span>
         <input type="range" class="mfr-seek" id="readerSeek" min="0" max="1000" step="1" value="0"
@@ -2304,9 +2330,27 @@
             <button type="button" data-pdf-zoom="10" aria-label="{{ _('Zoom in') }}">+</button>
           </div>
         </div>
+        <div class="mfr-foot-zoom" id="readerStripZoom" hidden>
+          <div class="mfr-seg">
+            <button type="button" data-strip-width="-1" title="{{ _('Narrower') }}" aria-label="{{ _('Narrower') }}">&minus;</button>
+            <button type="button" data-strip-width="reset" title="{{ _('Reset') }}">100%</button>
+            <button type="button" data-strip-width="1" title="{{ _('Wider') }}" aria-label="{{ _('Wider') }}">+</button>
+          </div>
+        </div>
+        <button type="button" class="mfr-btn mfr-btn--icon" id="readerAuto" aria-pressed="false"
+                title="{{ _('Auto-scroll') }}" aria-label="{{ _('Auto-scroll') }}" hidden>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+               stroke-linecap="round" stroke-linejoin="round"><path class="mfr-play" d="M7 5l11 7-11 7z"/>
+            <path class="mfr-pause" d="M8 5v14M16 5v14"/></svg>
+        </button>
 
         <button type="button" class="mfr-btn mfr-btn--aa" id="readerSheetBtn"
-                aria-label="{{ _('Reading settings') }}" aria-expanded="false">Aa</button>
+                aria-label="{{ _('Reading settings') }}" aria-expanded="false">
+          <span data-reader-text-only>Aa</span>
+          <span data-reader-comic-only hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
+               stroke-width="2" stroke-linecap="round"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/>
+            <circle cx="16" cy="7" r="3"/><circle cx="8" cy="17" r="3"/></svg></span>
+        </button>
       </div>
 
     </div>

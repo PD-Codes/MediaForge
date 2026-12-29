@@ -2546,6 +2546,7 @@ register_reading_source(
     chapters=lambda url, language: [{"id": 903, "number": "7.5", "title": ..., "volume": 2}],
     pages=lambda chapter: ["https://cdn.mymanga.example/903/1.webp", ...],
     feed={"new": browse_new, "popular": browse_popular},   # optional, same cards as search
+    languages=("en", "de", "fr"),                          # what the site has, to choose from
     headers={"Referer": "https://mymanga.example/"},       # sent with every image request
     color="#e11d48",
 )
@@ -2554,6 +2555,10 @@ register_reading_source(
 - **Search and `feed` return cards**, the same shape every other source returns.
   If the site has age ratings, put `"fsk"` into the cards and into `details`: an
   account with an age limit only ever sees and opens rated titles.
+- **`languages` is what an admin can choose from** (Settings → Sources → Languages of
+  manga and books); left out, every language MediaForge knows is offered. The title
+  window goes by the choice on its own. `search` and `feed` are yours:
+  `reading_sources.shown_languages("my_manga")` returns the chosen codes, `[]` for all.
 - **`chapters` may answer in any order.** MediaForge sorts by `number` (`7`,
   `"7.5"`, `"5a"`, `"12-13"`); an entry without one (an extra, a one-shot) comes
   last and is known by its title. `chapter` in `pages(chapter)` is your own dict
@@ -2569,10 +2574,11 @@ register_reading_source(
 - **Addresses must be public.** Pages and files are fetched by the server, and an
   address in the local network is refused.
 - **Posters still need `register_image_hosts()`**, pages do not.
-- **Downloads go to a location that holds this kind** (Settings, "Custom Paths"). If
-  there is none yet, the first download creates `Manga` or `eBooks` in the
-  download folder. A series that is already on disk goes on in its own folder, and
-  its chapters are recognized by their number, whichever tool named the files.
+- **Downloads go to the folder or location that holds this kind** (Library, "Choose
+  folders"). If there is none yet, the first download creates `Manga` or `eBooks`
+  in the download folder. A series that is already on disk goes on in its own
+  folder, and its chapters are recognized by their number, whichever tool named the
+  files.
 
 There is nothing to clean up: `unregister_module()` removes a reading source like
 every other registration. A module that also wants to run on an older MediaForge

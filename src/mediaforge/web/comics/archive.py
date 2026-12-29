@@ -25,6 +25,7 @@ image.
 from pathlib import Path
 import re
 import tarfile
+import time
 import zipfile
 
 from ..media_types import COMIC_PAGE_EXTS
@@ -198,6 +199,57 @@ def read_page(path, name, fmt=None):
     except Exception:
         logger.debug("[Comics] Cannot read %s from %s", name, path, exc_info=True)
     return None
+
+
+def _image_size(fh):
+    """[width, height] from the head of an image file, None if it has none we know."""
+    from PIL import Image
+    head = fh.read(30)
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        # By hand: Pillow reads a WebP to its end before it tells the size.
+        kind = head[12:16]
+        if kind == b"VP8X":
+            return [1 + int.from_bytes(head[24:27], "little"), 1 + int.from_bytes(head[27:30], "little")]
+        if kind == b"VP8L":
+            bits = int.from_bytes(head[21:25], "little")
+            return [1 + (bits & 0x3FFF), 1 + (bits >> 14 & 0x3FFF)]
+        if kind == b"VP8 ":
+            return [int.from_bytes(head[at:at + 2], "little") & 0x3FFF for at in (26, 28)]
+        return None
+    fh.seek(0)
+    with Image.open(fh, formats=("JPEG", "PNG", "GIF", "BMP")) as image:
+        # Browsers turn a photo the way its EXIF data says. Not asked of a PNG,
+        # which Pillow would decode for that.
+        turned = image.format == "JPEG" and image.getexif().get(0x0112, 1) >= 5
+        return list(image.size[::-1] if turned else image.size)
+
+
+def page_sizes(path, names, fmt=None, budget=2.0) -> list:
+    """[width, height] of each page of `names`, None where it is not known.
+
+    Reads the head of every image, a few KB, and stops after `budget` seconds:
+    the reader waits for this, and it can do without. Not for .cb7, where one
+    head costs as much as the whole archive.
+    """
+    fmt = fmt or sniff(path)
+    sizes = [None] * len(names)
+    if fmt not in (FMT_ZIP, FMT_TAR):
+        return sizes
+    until = time.monotonic() + budget
+    try:
+        with zipfile.ZipFile(path) if fmt == FMT_ZIP else tarfile.open(path) as box:
+            member = box.open if fmt == FMT_ZIP else box.extractfile
+            for index, name in enumerate(names):
+                if time.monotonic() > until:
+                    break
+                try:
+                    with member(name) as fh:
+                        sizes[index] = _image_size(fh)
+                except Exception:       # a broken image, the others may be fine
+                    logger.debug("[Comics] No size for %s in %s", name, path, exc_info=True)
+    except Exception:
+        logger.debug("[Comics] Cannot measure the pages of %s", path, exc_info=True)
+    return sizes
 
 
 def page_count(path, fmt=None) -> int:

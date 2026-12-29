@@ -1689,3 +1689,43 @@ def test_the_key_is_stored_encrypted(app):
         assert "encrypt-me-please" not in str(row["value"])
         assert db.get_setting(cv.SETTING_API_KEY, "") == "encrypt-me-please"
         db.set_setting(cv.SETTING_API_KEY, "")
+
+
+# ---------------------------------------------------------------------------
+# Page sizes: what the reader lays its pages out with before they arrive
+# ---------------------------------------------------------------------------
+def test_page_sizes_come_from_the_head_of_the_images(tmp_path):
+    import io
+    import tarfile
+
+    from PIL import Image
+
+    def image(fmt, size, mode="RGB", **options):
+        out = io.BytesIO()
+        Image.new(mode, size, 128).save(out, fmt, **options)
+        return out.getvalue()
+    lying = Image.Exif()
+    lying[0x0112] = 6       # a photo of a page, which browsers turn upright
+    pages = {
+        "1.jpg": (image("JPEG", (940, 1786)), [940, 1786]),
+        "2.png": (image("PNG", (800, 1201)), [800, 1201]),
+        "3.webp": (image("WEBP", (701, 1003)), [701, 1003]),
+        "4.webp": (image("WEBP", (1601, 1099), lossless=True), [1601, 1099]),
+        "5.webp": (image("WEBP", (512, 777), "RGBA"), [512, 777]),
+        "6.jpg": (b"\xff\xd8\xff\xe0broken", None),
+        "7.gif": (image("GIF", (30, 45), "L"), [30, 45]),
+        "8.jpg": (image("JPEG", (1600, 1100), exif=lying), [1100, 1600]),
+    }
+    comic = _cbz(tmp_path / "a.cbz", pages, {name: data for name, (data, _size) in pages.items()})
+    with tarfile.open(tmp_path / "a.cbt", "w") as tar:
+        for name, (data, _size) in pages.items():
+            member = tarfile.TarInfo(name)
+            member.size = len(data)
+            tar.addfile(member, io.BytesIO(data))
+    for path in (comic, tmp_path / "a.cbt"):
+        names = archive.list_pages(path)
+        assert archive.page_sizes(path, names) == [size for _data, size in pages.values()]
+    # The reader waits for them: no slow share may keep it, and no odd file.
+    assert archive.page_sizes(comic, ["1.jpg", "2.png"], budget=-1) == [None, None]
+    assert archive.page_sizes(tmp_path / "gone.cbz", ["1.jpg"], "zip") == [None]
+    assert archive.page_sizes(comic, ["1.jpg"], "sevenzip") == [None]

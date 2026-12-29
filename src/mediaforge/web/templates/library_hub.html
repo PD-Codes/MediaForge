@@ -49,16 +49,15 @@
     {% endfor %}
   </div>
 
-  {# Settings is admin-only (others are redirected home), and the custom paths
-     live on its Downloads tab -- "#paths" is no tab and opened the overview. #}
   {% if not auth_enabled or (current_user and current_user.role == 'admin') %}
   <p class="lib-hub-foot">
-    {{ _('Which library a folder shows up in is set per download path.') }}
-    <a href="{{ url_for('settings_page') }}#downloads">{{ _('Configure paths') }}</a>
+    {{ _('You decide which folders belong to which library.') }}
+    <button type="button" class="btn btn-secondary btn-sm" data-library-folders="">{{ _('Choose folders') }}</button>
   </p>
   {% endif %}
 
 </div>
+{% include "_library_folders.html" %}
 {% endblock %}
 {% block scripts %}
 <script src="{{ url_for('static', filename='library_hub.js') }}"></script>

@@ -13,7 +13,7 @@ from ...providers import resolve_provider
 from ...providers import movie_only_provider_for
 from ...home_feed import READING_FEED_TYPES
 from ...providers import series_url_for
-from ...reading_sources import ReadingSection, ReadingTitle, reading_source_for
+from ...reading_sources import ReadingSection, ReadingTitle, reading_source_for, shown_languages
 from ...search import hanime_search
 from ...search import megakino_search
 from ...search import filmo_search
@@ -1017,14 +1017,18 @@ def _reading_title(url) -> dict:
 
 
 def _reading_sections(url) -> dict:
-    """/api/seasons: one entry per language, its chapters are loaded on demand."""
+    """/api/seasons: one entry per language, its chapters are loaded on demand.
+    ``other_languages`` names what there is if none of them is to be shown."""
+    title = ReadingTitle(url)
+    shown = shown_languages(title.source.source_id)
+    sections = [s for s in title.seasons if not shown or s.language in shown]
     return {"seasons": [{
         "url": section.url,
         "season_number": section.season_number,
         "episode_count": 0,
         "are_movies": False,
         "language": section.label,
-    } for section in ReadingTitle(url).seasons]}
+    } for section in sections], "other_languages": [] if sections else [s.label for s in title.seasons]}
 
 
 def _reading_chapters(url) -> dict:

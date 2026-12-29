@@ -786,3 +786,30 @@ def test_reading_direction_and_strip_of_a_file(as_user, shelves, where, info, rt
         data = client.get("/api/library/comic/pages", query_string={"path": str(path)}).get_json()
         assert data["ok"] and data["count"] == 2
         assert (data["rtl"], data["strip"]) == (rtl, strip)
+
+
+def test_the_reader_knows_what_comes_before_and_after(as_user, shelves):
+    """Also when a comic is opened from the home page, where the shelf is not at hand."""
+    client = as_user("admin")
+
+    def around(path):
+        answer = client.get("/api/library/comic/chapters", query_string={"path": str(path)})
+        return answer.status_code, [c["title"] for c in answer.get_json().get("chapters") or []]
+    blame, batman = shelves["roots"]["manga"] / "Blame", shelves["roots"]["comic"] / "Batman"
+    assert around(blame / "Blame - Chapter 002.cbz") == (200, ["Blame #1", "Blame #2", "Blame #12.5"])
+    assert around(blame / "Blame - Chapter 002 [de].cbz") == (200, ["Blame #002"]), "only its own language"
+    assert around(batman / "Batman 001.cbz") == (200, ["Batman #001"]), "the other volume is another series"
+    assert around(_manga_cbz(blame / "New.cbz")) == (200, []), "not scanned yet"
+    assert around("/etc/passwd")[0] == 404
+    first = client.get("/api/library/comic/chapters", query_string={
+        "path": str(blame / "Blame - Chapter 001.cbz")}).get_json()["chapters"][0]
+    assert first["path"].endswith("Blame - Chapter 001.cbz") and first["key"].startswith("comic|blame|1|")
+    assert first["label"] == "#1"
+
+
+def test_nobody_sees_the_chapters_of_a_location_that_is_not_theirs(as_user, shelves, monkeypatch):
+    from mediaforge.web.routes import library
+    monkeypatch.setattr(library, "lib_current_scope", lambda: [str(shelves["ids"]["comic"])])
+    path = shelves["roots"]["manga"] / "Blame" / "Blame - Chapter 001.cbz"
+    answer = as_user("admin").get("/api/library/comic/chapters", query_string={"path": str(path)})
+    assert not (answer.get_json() or {}).get("chapters")

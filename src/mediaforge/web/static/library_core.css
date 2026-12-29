@@ -54,6 +54,8 @@
    adds the status row underneath it (scan/watcher/move-pill/last scan).
    ============================================================ */
 #libToolbar { margin-bottom: 8px; }
+/* Shares its row with the buttons instead of pushing them into the next one. */
+.lib-search { flex: 1 1 200px; width: auto; }
 
 .lib-status-row {
   display: flex; align-items: center; gap: 10px;
@@ -389,6 +391,8 @@
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex-shrink: 1;
 }
 .lib-detail-close { margin-left: auto; flex-shrink: 0; }
+.lib-detail-shelf { margin-left: auto; flex-shrink: 0; }
+.lib-detail-shelf + .lib-detail-close { margin-left: 0; }
 
 .lib-detail-row > .lib-body { margin-left: 10px; border-left: 1px solid var(--border); }
 .lib-detail-row > .lib-body.lib-expanded { padding: 2px 0; }

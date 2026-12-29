@@ -406,7 +406,8 @@ function libPaintBooks(items) {
           : (window.libIsScanning
              ? t("Bibliothek wird eingelesen …", "Reading the library …")
              : t("Keine Bücher gefunden. Lege EPUB-, MOBI-, AZW3- oder PDF-Dateien in einen deiner Bibliothekspfade.",
-                 "No books found. Put EPUB, MOBI, AZW3 or PDF files into one of your library paths."))) + '</p>';
+                 "No books found. Put EPUB, MOBI, AZW3 or PDF files into one of your library paths."))) + '</p>' +
+        (libSearchQuery || window.libIsScanning ? "" : libFoldersButton());
     }
     libRenderPagination(0);
     return;

@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS custom_paths (
     name TEXT NOT NULL,
     path TEXT NOT NULL,
     default_sites TEXT NOT NULL DEFAULT '',
-    media_kinds TEXT NOT NULL DEFAULT 'video'
+    media_kinds TEXT NOT NULL DEFAULT 'video',
+    folder_kinds TEXT NOT NULL DEFAULT ''
 );
 """
 
@@ -49,6 +50,11 @@ def init_custom_paths_db():
                 "ALTER TABLE custom_paths ADD COLUMN media_kinds TEXT NOT NULL "
                 f"DEFAULT '{_DEFAULT_MEDIA_KINDS}'"
             )
+        # The folders inside it that belong elsewhere (web/library_folders.py).
+        if "folder_kinds" not in columns:
+            conn.execute(
+                "ALTER TABLE custom_paths ADD COLUMN folder_kinds TEXT NOT NULL DEFAULT ''"
+            )
         conn.commit()
     finally:
         conn.close()
@@ -58,7 +64,8 @@ def get_custom_paths():
     conn = get_db()
     try:
         rows = conn.execute(
-            "SELECT id, name, path, default_sites, media_kinds FROM custom_paths ORDER BY id"
+            "SELECT id, name, path, default_sites, media_kinds, folder_kinds "
+            "FROM custom_paths ORDER BY id"
         ).fetchall()
         return [dict(r) for r in rows]
     finally:
@@ -88,13 +95,13 @@ def default_custom_path_for_url(url):
     return None
 
 
-def add_custom_path(name, path, default_sites="", media_kinds=None):
+def add_custom_path(name, path, default_sites="", media_kinds=None, folder_kinds=""):
     conn = get_db()
     try:
         cur = conn.execute(
-            "INSERT INTO custom_paths (name, path, default_sites, media_kinds) "
-            "VALUES (?, ?, ?, ?)",
-            (name, path, default_sites, media_kinds or _DEFAULT_MEDIA_KINDS),
+            "INSERT INTO custom_paths (name, path, default_sites, media_kinds, folder_kinds) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (name, path, default_sites, media_kinds or _DEFAULT_MEDIA_KINDS, folder_kinds),
         )
         conn.commit()
         return cur.lastrowid
@@ -103,7 +110,7 @@ def add_custom_path(name, path, default_sites="", media_kinds=None):
 
 
 def update_custom_path(path_id, name=None, path=None, default_sites=None,
-                       media_kinds=None):
+                       media_kinds=None, folder_kinds=None):
     """Update the supplied fields of a custom download path."""
     fields = []
     values = []
@@ -119,6 +126,9 @@ def update_custom_path(path_id, name=None, path=None, default_sites=None,
     if media_kinds is not None:
         fields.append("media_kinds = ?")
         values.append(media_kinds)
+    if folder_kinds is not None:
+        fields.append("folder_kinds = ?")
+        values.append(folder_kinds)
     if not fields:
         return
 
@@ -179,7 +189,8 @@ def get_custom_path_by_id(path_id):
     conn = get_db()
     try:
         row = conn.execute(
-            "SELECT id, name, path, default_sites, media_kinds FROM custom_paths WHERE id = ?",
+            "SELECT id, name, path, default_sites, media_kinds, folder_kinds "
+            "FROM custom_paths WHERE id = ?",
             (path_id,),
         ).fetchone()
         return dict(row) if row else None

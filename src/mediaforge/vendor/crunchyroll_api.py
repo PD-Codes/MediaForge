@@ -54,6 +54,10 @@ class LoginError(CrunchyrollError):
     """Authentication failed (invalid credentials or expired token)."""
 
 
+class InvalidCredentialsError(LoginError):
+    """The account's e-mail address or password is wrong."""
+
+
 class NotAuthenticatedError(CrunchyrollError):
     """An action that requires a logged-in session was called without one."""
 
@@ -1082,6 +1086,7 @@ class CrunchyrollClient:
         # _update_platform_credentials) or restored from a cached session.
         self._basic_auth: Optional[str] = None
         self._credentials_fetched = False
+        self._app_user_agent = USER_AGENT
 
         # An impersonating session (e.g. curl_cffi) already sends a User-Agent
         # and sec-ch-ua headers that match its TLS fingerprint; overriding the
@@ -1224,11 +1229,12 @@ class CrunchyrollClient:
             return False
         self._basic_auth = new_auth
         # The user agent has to match the app the credentials belong to.
-        if (not self.config.user_agent and not self._impersonating
-                and version and version_code):
-            self.http.headers["User-Agent"] = ANDROID_TV_USER_AGENT_TEMPLATE.format(
+        if version and version_code:
+            self._app_user_agent = ANDROID_TV_USER_AGENT_TEMPLATE.format(
                 version=version, version_code=version_code
             )
+            if not self.config.user_agent and not self._impersonating:
+                self.http.headers["User-Agent"] = self._app_user_agent
         return True
 
     def _token_request(self, data: Dict[str, str]) -> requests.Response:
@@ -1238,6 +1244,10 @@ class CrunchyrollClient:
                 "Authorization": self._current_basic_auth(),
                 "Content-Type": "application/x-www-form-urlencoded",
                 "ETP-Anonymous-ID": self.device_id,
+                # Also on an impersonating session: with the user agent of a
+                # browser the endpoint refuses every password, right or wrong
+                # ("unsupported_grant_type").
+                "User-Agent": self.config.user_agent or self._app_user_agent,
             }
             return self.http.post(
                 TOKEN, headers=headers, data=data, timeout=self.config.timeout
@@ -1333,7 +1343,11 @@ class CrunchyrollClient:
                 "Config.basic_auth with current credentials."
             )
         if resp.status_code in (400, 401) and grant == "password":
-            raise LoginError("Failed to authenticate: invalid credentials.")
+            if "invalid_grant" in (resp.text or ""):
+                raise InvalidCredentialsError("The e-mail address or the password is wrong.")
+            reason = re.search(r'"error"\s*:\s*"([\w.-]+)"', resp.text or "")
+            raise LoginError("Crunchyroll refused the login request (%s)." % (
+                reason.group(1) if reason else resp.status_code))
         token = self._parse_response(resp)
         if "access_token" not in token:
             raise LoginError("Token response did not contain an access token.")
