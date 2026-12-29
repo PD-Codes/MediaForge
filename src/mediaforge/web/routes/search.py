@@ -61,11 +61,13 @@ from flask import render_template
 from flask import request
 from flask import session
 from html import unescape as _html_unescape
+import difflib
 import json
 import os
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from ..tmdb_cache import _tmdb_lookup_cached
 from ..tmdb_cache import _tmdb_rl
 from .image_proxy import _poster_proxy
@@ -133,6 +135,28 @@ def _cached_series_model(prov, url):
         if _series_build_locks.get(url) is build_lock and not build_lock.locked():
             _series_build_locks.pop(url, None)
     return model
+
+
+# Counting episodes costs one page fetch per season. Shared and small: at most
+# three fetches hit the source site at once, and the long-lived threads keep
+# their (thread-local) HTTP connections open between requests.
+_season_count_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="season-count")
+
+
+def _fuzzy_catalogue_search(keyword, site):
+    """Closest titles in the locally stored catalogue, best match first.
+
+    The sites only match exact spelling, so "onepice" and even "onepiece" find
+    nothing there. Local only; empty when the catalogue was never loaded.
+    """
+    from ..db import load_catalogue
+
+    def norm(text):
+        return re.sub(r"\W+", "", text.lower())
+
+    titles = {norm(entry["title"]): entry for entry in load_catalogue(site)}
+    return [{"title": titles[match]["title"], "url": titles[match]["url"]}
+            for match in difflib.get_close_matches(norm(keyword), titles, n=5, cutoff=0.8)]
 
 
 def _cached_season_model(prov, url, series):
@@ -1193,6 +1217,10 @@ def register_search_routes(app):
                     logger.debug("[CineInfo] Fallback Hyphen: Searching for %r", clean_hyphen)
                     results = _get_site_results(clean_hyphen, site)
 
+            # Fallback for typos and missing spaces
+            if not results:
+                results = _fuzzy_catalogue_search(keyword, site)
+
         else:
             # Unknown source id. This used to fall through to
             # _get_site_results(), whose else-branch queries AniWorld -- so a
@@ -1858,6 +1886,9 @@ def register_search_routes(app):
         GET /api/seasons. Called from app.js's openSeries() and
         autosync_filter.js, and from seerr.js, to populate the season
         picker. Movies are represented as a single fake season.
+
+        ``counts=0`` leaves episode_count null, which saves fetching every
+        season page for callers that load the episodes themselves anyway.
         """
         url = request.args.get("url", "").strip()
         if not url:
@@ -1919,14 +1950,18 @@ def register_search_routes(app):
                 return jsonify({
                     "error": f"Provider {prov.name} does not support series",
                 }), 400
-            series = _cached_series_model(prov, url)
+            seasons = list(_cached_series_model(prov, url).seasons)
+            if request.args.get("counts") == "0":
+                counts = [None] * len(seasons)
+            else:
+                counts = _season_count_pool.map(lambda s: s.episode_count, seasons)
             seasons_data = []
-            for season in series.seasons:
+            for season, episode_count in zip(seasons, counts):
                 seasons_data.append(
                     {
                         "url": season.url,
                         "season_number": season.season_number,
-                        "episode_count": season.episode_count,
+                        "episode_count": episode_count,
                         "are_movies": getattr(season, "are_movies", False),
                     }
                 )
