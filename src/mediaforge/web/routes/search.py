@@ -61,11 +61,14 @@ from flask import render_template
 from flask import request
 from flask import session
 from html import unescape as _html_unescape
+from types import SimpleNamespace
+import difflib
 import json
 import os
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from ..tmdb_cache import _tmdb_lookup_cached
 from ..tmdb_cache import _tmdb_rl
 from .image_proxy import _poster_proxy
@@ -101,8 +104,93 @@ _series_cache_lock = threading.Lock()
 _series_build_locks: dict = {}      # url -> Lock, so one build per URL at a time
 
 
+# ---------------------------------------------------------------------------
+# Season and episode lists that survive a restart.
+#
+# Only the parsed fields are stored (about 5 KB per season instead of 300 KB of
+# HTML), in the browse_cache table, which drops rows after seven days. Whether
+# an episode is downloaded is never stored. When the site cannot be read, a
+# stored list is used whatever its age. Limited to the two sites whose Season
+# can be rebuilt from its URL alone.
+# ---------------------------------------------------------------------------
+_STORED_PROVIDERS = ("AniWorld", "SerienStream")
+_STORED_TTL = 6 * 3600.0                # what can still change: newest season, films
+_STORED_TTL_OLD_SEASON = 7 * 86400.0
+_STORED_SERIES_FIELDS = ("title", "title_cleaned", "description", "genres",
+                         "poster_url", "release_year", "imdb")
+
+
+def _load_stored(kind, prov, url, ttl=None):
+    """The stored value, or None when missing or older than *ttl* seconds."""
+    from ..db import get_browse_cache_stale
+    if prov.name not in _STORED_PROVIDERS:
+        return None
+    row = get_browse_cache_stale(f"{kind}:{url}")
+    if row is None or (ttl is not None and time.time() - row[1] > ttl):
+        return None
+    return row[0]
+
+
+def _store(kind, prov, url, data):
+    from ..db import set_browse_cache
+    if prov.name in _STORED_PROVIDERS:
+        try:
+            set_browse_cache(f"{kind}:{url}", data)
+        except Exception as exc:
+            logger.warning("[SeasonCache] could not store %s: %s", url, exc)
+
+
+def _store_series(prov, url, model):
+    if prov.name not in _STORED_PROVIDERS:
+        return
+    try:
+        fields = {name: getattr(model, name, None) for name in _STORED_SERIES_FIELDS}
+        seasons = [season.url for season in model.seasons]
+    except Exception as exc:
+        logger.debug("[SeasonCache] %s is not storable: %s", url, exc)
+        return
+    if seasons:
+        _store("series", prov, url, {"fields": fields, "seasons": seasons})
+
+
+def _stored_series(prov, url, ttl=None):
+    """Stand-in for the series model, built without fetching its page."""
+    data = _load_stored("series", prov, url, ttl)
+    if data is None:
+        return None
+    series = SimpleNamespace(**data["fields"])
+    series.seasons = [prov.season_cls(url=u, series=series) for u in data["seasons"]]
+    return series
+
+
+def _stored_season(prov, url, ttl=None):
+    """Stand-in for the season model, built without fetching its page."""
+    data = _load_stored("episodes", prov, url, ttl)
+    if data is None:
+        return None
+    season = SimpleNamespace(season_number=data["season_number"])
+    season.episodes = [
+        SimpleNamespace(**{**ep, "season": season, "file_number_candidates":
+                           [tuple(pair) for pair in ep["file_number_candidates"]]})
+        for ep in data["episodes"]
+    ]
+    return season
+
+
+def _season_ttl(season, series):
+    """Finished seasons rarely change; the newest one and films do."""
+    numbers = [s.season_number for s in getattr(series, "seasons", None) or []
+               if not getattr(s, "are_movies", False)]
+    finished = (not getattr(season, "are_movies", False)
+                and numbers and season.season_number < max(numbers))
+    return _STORED_TTL_OLD_SEASON if finished else _STORED_TTL
+
+
 def _cached_series_model(prov, url):
-    """prov.series_cls(url=url), reused for a few minutes (see above)."""
+    """prov.series_cls(url=url), or its stored stand-in (see above)."""
+    stored = _stored_series(prov, url, _STORED_TTL)
+    if stored is not None:
+        return stored
     now = time.monotonic()
     with _series_cache_lock:
         hit = _series_cache.get(url)
@@ -129,10 +217,35 @@ def _cached_series_model(prov, url):
                 while len(_series_cache) >= _SERIES_CACHE_MAX:
                     _series_cache.pop(next(iter(_series_cache)), None)
                 _series_cache[url] = (stamp + _SERIES_CACHE_TTL, model)
+            _store_series(prov, url, model)
+        else:
+            model = _stored_series(prov, url) or model
     with _series_cache_lock:
         if _series_build_locks.get(url) is build_lock and not build_lock.locked():
             _series_build_locks.pop(url, None)
     return model
+
+
+# Counting episodes costs one page fetch per season. Shared and small: at most
+# three fetches hit the source site at once, and the long-lived threads keep
+# their (thread-local) HTTP connections open between requests.
+_season_count_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="season-count")
+
+
+def _fuzzy_catalogue_search(keyword, site):
+    """Closest titles in the locally stored catalogue, best match first.
+
+    The sites only match exact spelling, so "onepice" and even "onepiece" find
+    nothing there. Local only; empty when the catalogue was never loaded.
+    """
+    from ..db import load_catalogue
+
+    def norm(text):
+        return re.sub(r"\W+", "", text.lower())
+
+    titles = {norm(entry["title"]): entry for entry in load_catalogue(site)}
+    return [{"title": titles[match]["title"], "url": titles[match]["url"]}
+            for match in difflib.get_close_matches(norm(keyword), titles, n=5, cutoff=0.8)]
 
 
 def _cached_season_model(prov, url, series):
@@ -1193,6 +1306,10 @@ def register_search_routes(app):
                     logger.debug("[CineInfo] Fallback Hyphen: Searching for %r", clean_hyphen)
                     results = _get_site_results(clean_hyphen, site)
 
+            # Fallback for typos and missing spaces
+            if not results:
+                results = _fuzzy_catalogue_search(keyword, site)
+
         else:
             # Unknown source id. This used to fall through to
             # _get_site_results(), whose else-branch queries AniWorld -- so a
@@ -1858,6 +1975,9 @@ def register_search_routes(app):
         GET /api/seasons. Called from app.js's openSeries() and
         autosync_filter.js, and from seerr.js, to populate the season
         picker. Movies are represented as a single fake season.
+
+        ``counts=0`` leaves episode_count null, which saves fetching every
+        season page for callers that load the episodes themselves anyway.
         """
         url = request.args.get("url", "").strip()
         if not url:
@@ -1920,13 +2040,23 @@ def register_search_routes(app):
                     "error": f"Provider {prov.name} does not support series",
                 }), 400
             series = _cached_series_model(prov, url)
+            seasons = list(series.seasons)
+
+            def _count(season):
+                stored = _stored_season(prov, season.url, _season_ttl(season, series))
+                return len(stored.episodes) if stored else season.episode_count
+
+            if request.args.get("counts") == "0":
+                counts = [None] * len(seasons)
+            else:
+                counts = _season_count_pool.map(_count, seasons)
             seasons_data = []
-            for season in series.seasons:
+            for season, episode_count in zip(seasons, counts):
                 seasons_data.append(
                     {
                         "url": season.url,
                         "season_number": season.season_number,
-                        "episode_count": season.episode_count,
+                        "episode_count": episode_count,
                         "are_movies": getattr(season, "are_movies", False),
                     }
                 )
@@ -2125,6 +2255,19 @@ def register_search_routes(app):
             except Exception:
                 series = None
             season = _cached_season_model(prov, url, series)
+            stored = _stored_season(prov, url, _season_ttl(season, series))
+            if stored is None:
+                try:
+                    readable = bool(season.episodes)
+                except Exception:
+                    stored = _stored_season(prov, url)
+                    if stored is None:
+                        raise
+                else:
+                    if not readable:
+                        stored = _stored_season(prov, url)
+            if stored is not None:
+                season = stored
 
             # Scan download directory for downloaded episodes.
             # Uses S##E### filename matching so it works regardless of
@@ -2313,6 +2456,7 @@ def register_search_routes(app):
             # series-wide (the scan rglobs the whole title folder), so it would
             # report seasons the caller did not ask about.
             _season_hits = []
+            to_store = []
             for ep in season.episodes:
                 # Not just (season_number, episode_number): with AniWorld's
                 # absolute-numbering option the same episode is called S02E062
@@ -2341,6 +2485,17 @@ def register_search_routes(app):
                         "languages": ep_languages.get(ep.url, getattr(ep, "listed_languages", [])),
                     }
                 )
+                to_store.append({
+                    "url": ep.url,
+                    "episode_number": ep.episode_number,
+                    "title_de": getattr(ep, "title_de", ""),
+                    "title_en": getattr(ep, "title_en", ""),
+                    "listed_languages": episodes_data[-1]["languages"],
+                    "file_number_candidates": _candidates,
+                })
+            if stored is None and to_store:
+                _store("episodes", prov, url,
+                       {"season_number": season.season_number, "episodes": to_store})
             return jsonify(
                 {
                     "episodes": episodes_data,

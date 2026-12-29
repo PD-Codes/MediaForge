@@ -130,6 +130,11 @@ _MIN_ATTEMPT_TIMEOUT = 3.0
 # read phase may use the full per-attempt slice.
 _CONNECT_TIMEOUT_CAP = 8.0
 
+# Connect cap while there is another mirror to fall back to. A reachable host
+# accepts a connection in well under a second; waiting the full timeout for a
+# dead one stalled the first search or page load every _PRIMARY_RETRY_AFTER.
+_FAILOVER_CONNECT_TIMEOUT = 2.0
+
 # HTTP statuses that mean "this host is not serving the site right now" and
 # are therefore worth retrying on the next mirror rather than handing back
 # to the caller.
@@ -604,6 +609,14 @@ def request_with_failover(session, method, url, budget=None, probe=False, **kwar
             call_kwargs["verify"] = verify
         if per_attempt is not None:
             call_kwargs["timeout"] = (min(_CONNECT_TIMEOUT_CAP, per_attempt), per_attempt)
+        if not is_last and not probe:
+            timeout = call_kwargs.get("timeout") or getattr(session, "timeout", None) or (10, 30)
+            if isinstance(timeout, (int, float)):
+                timeout = (timeout, timeout)
+            if isinstance(timeout, tuple) and len(timeout) == 2:
+                connect, read = timeout
+                call_kwargs["timeout"] = (
+                    min(connect or _FAILOVER_CONNECT_TIMEOUT, _FAILOVER_CONNECT_TIMEOUT), read)
 
         try:
             resp = session.request(method, cand_url, **call_kwargs)
