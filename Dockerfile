@@ -123,9 +123,20 @@ RUN uv sync --frozen --no-dev && \
            /usr/local/bin/pip /usr/local/bin/pip3 /usr/local/bin/pip3.* && \
     chown -R mediaforge:mediaforge /app/.venv /app/src
 
-# Entrypoint script for logged startup sequence
+# Entrypoint script for logged startup sequence.
+#
+# chmod 755 (not `+x`): the runtime user is the unprivileged `mediaforge`, while
+# this file is owned by root. `chmod +x` only adds the execute bit to whatever
+# read bits the copied file already had -- if the source arrived with a
+# restrictive mode (e.g. 600, as happens when the repo is copied from Windows to
+# a NAS), the result is 700 (rwx------), so `mediaforge` can neither read nor
+# execute it and the container dies with
+#   /bin/sh: 0: cannot open /entrypoint.sh: Permission denied
+# 755 (rwxr-xr-x) guarantees read+execute for every user regardless of the source
+# mode. The sed strips any CRLF line endings a Windows checkout may have added,
+# which would otherwise make the kernel look for the interpreter "/bin/sh\r".
 COPY entrypoint.sh /entrypoint.sh
-RUN chmod +x /entrypoint.sh
+RUN sed -i 's/\r$//' /entrypoint.sh && chmod 755 /entrypoint.sh
 
 # Drop privileges for runtime
 USER mediaforge

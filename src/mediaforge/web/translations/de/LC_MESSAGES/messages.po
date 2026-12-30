@@ -13045,3 +13045,7 @@ msgstr "Sprachen von Manga und Büchern"
 #: src/mediaforge/web/templates/settings.html
 msgid "Only chapters in these languages are offered. Titles without any are left out of the search and the start page. What Auto-Sync already follows goes on."
 msgstr "Nur Kapitel in diesen Sprachen werden angeboten. Titel ohne solche fehlen in der Suche und auf der Startseite. Was Auto-Sync schon verfolgt, läuft weiter."
+
+#: src/mediaforge/web/templates/settings.html:1449
+msgid "Submit directly without solving the captcha (recommended on a GPU-less server/NAS/Docker where Cloudflare never issues a token — the stream site returns the provider URL on submit anyway). Fastest option."
+msgstr "Direkt absenden, ohne das Captcha zu lösen (empfohlen auf einem Server/NAS/Docker ohne GPU, wo Cloudflare nie einen Token ausstellt — die Streaming-Seite liefert die Provider-URL beim Absenden trotzdem). Schnellste Option."

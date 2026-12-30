@@ -233,6 +233,7 @@ async function loadSettings() {
     _setCb("captchaWebglSpoof",     (data.captcha_webgl_spoof ?? "0") === "1");
     _setCb("captchaManual",         (data.captcha_manual ?? "0") === "1");
     _setCb("captchaVisible",        (data.captcha_visible ?? "0") === "1");
+    _setCb("captchaDirectSubmit",   (data.captcha_direct_submit ?? "0") === "1");
     const captchaTimeoutEl = document.getElementById("captchaTimeout");
     if (captchaTimeoutEl) captchaTimeoutEl.value = data.captcha_timeout || "";
 
@@ -2005,6 +2006,7 @@ async function saveCaptchaSettings() {
     persistent_profile: cb("browserPersistentProfile"),
     manual:             cb("captchaManual"),
     visible:            cb("captchaVisible"),
+    direct_submit:      cb("captchaDirectSubmit"),
     adblock:            cb("captchaAdblock"),
     adtab_guard:        cb("captchaAdtabGuard"),
     overlay_removal:    cb("captchaOverlayRemoval"),

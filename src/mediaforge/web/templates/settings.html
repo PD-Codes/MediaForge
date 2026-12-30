@@ -1444,6 +1444,10 @@
       </div>
       <h3 class="settings-subtitle" style="padding:0 22px">{{ _('Captcha options') }}</h3>
       <div style="padding:0 22px 8px;display:flex;flex-direction:column;gap:6px">
+          <label class="settings-checkbox-row" for="captchaDirectSubmit">
+            <input type="checkbox" class="chb-main" id="captchaDirectSubmit" onchange="saveCaptchaSettings()" />
+            <span>{{ _('Submit directly without solving the captcha (recommended on a GPU-less server/NAS/Docker where Cloudflare never issues a token — the stream site returns the provider URL on submit anyway). Fastest option.') }}</span>
+          </label>
           <label class="settings-checkbox-row" for="captchaManual">
             <input type="checkbox" class="chb-main" id="captchaManual" onchange="saveCaptchaSettings()" />
             <span>{{ _('Solve manually (no auto-click) — only your own click on the checkbox counts') }}</span>

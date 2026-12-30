@@ -558,6 +558,7 @@ def register_settings_routes(app):
                 "captcha_webgl_spoof":        get_setting("captcha_webgl_spoof",     "0"),
                 "captcha_manual":             get_setting("captcha_manual",          "0"),
                 "captcha_visible":            get_setting("captcha_visible",         "0"),
+                "captcha_direct_submit":      get_setting("captcha_direct_submit",   "0"),
                 "captcha_timeout":            get_setting("captcha_timeout",         ""),
                 "cineinfo": {
                     "tmdb_api_key":   get_setting("cineinfo_tmdb_api_key",   ""),
@@ -1046,6 +1047,7 @@ def register_settings_routes(app):
             ("webgl_spoof",     "captcha_webgl_spoof"),
             ("manual",          "captcha_manual"),
             ("visible",         "captcha_visible"),
+            ("direct_submit",   "captcha_direct_submit"),
         ):
             if key in data:
                 set_setting(db_key, _b(key))
