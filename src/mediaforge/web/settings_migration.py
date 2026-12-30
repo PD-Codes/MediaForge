@@ -302,9 +302,14 @@ def _apply_captcha_env():
 
     # Opt-in features (default OFF)
     for db_key, env in (
-        ("captcha_webgl_spoof", "MEDIAFORGE_SPOOF_WEBGL"),
-        ("captcha_manual",      "MEDIAFORGE_CAPTCHA_MANUAL"),
-        ("captcha_visible",     "MEDIAFORGE_CAPTCHA_VISIBLE"),
+        ("captcha_webgl_spoof",   "MEDIAFORGE_SPOOF_WEBGL"),
+        ("captcha_manual",        "MEDIAFORGE_CAPTCHA_MANUAL"),
+        ("captcha_visible",       "MEDIAFORGE_CAPTCHA_VISIBLE"),
+        # "Direct submit": skip solving and submit the player-prepare form right
+        # away (see playwright.captcha._captcha_force_submit_delay). Lets a
+        # GPU-less NAS/Docker, where Cloudflare never issues a token, still get
+        # the provider URL back on submit.
+        ("captcha_direct_submit", "MEDIAFORGE_CAPTCHA_DIRECT_SUBMIT"),
     ):
         if _on(db_key, "0"):
             os.environ[env] = "1"

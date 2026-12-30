@@ -722,6 +722,93 @@ def _captcha_timeout(default_seconds: int) -> int:
         return default_seconds
 
 
+# Grace (seconds) used by _captcha_force_submit_delay() when the fallback is on
+# but no explicit delay was set. Long enough that a host which CAN solve the
+# challenge always gets its token and submits through the normal path first.
+_DEFAULT_FORCE_SUBMIT_DELAY = 25
+
+# Grace used in "direct submit" mode (Settings → Captcha, or
+# MEDIAFORGE_CAPTCHA_DIRECT_SUBMIT=1): short, so the form is submitted almost
+# immediately -- the deliberate bypass the standalone H0melab downloader uses.
+# Not zero: the loop starts right after the provider button is clicked, so a few
+# seconds let the modal's "Weiter" button render first (a submit that lands
+# before it is there just retries on the next iteration anyway).
+_DIRECT_SUBMIT_DELAY = 3
+
+
+def _captcha_force_submit_delay() -> int:
+    """Seconds the modal solvers wait before submitting the "Weiter" form even
+    though the captcha was never solved (0 disables this fallback).
+
+    The SerienStream / AniWorld player-prepare form is normally submitted only
+    once every captcha widget in the modal holds a token (see
+    _ChallengeSolver.ready_to_submit). That is right when the challenge can
+    actually be solved -- but on a GPU-less host it often cannot: under
+    Xvfb/Docker on a NAS, Chromium renders WebGL in software (SwiftShader / Mesa
+    llvmpipe), Cloudflare scores that fingerprint as a bot and never issues a
+    Turnstile token, so ``ready_to_submit`` stays False, the loop spins until the
+    timeout and the download sticks at 0 % with nothing submitted. That is the
+    one difference from a real desktop (hardware GPU → token in a few seconds)
+    that makes the solver "work on my PC but not in the NAS container".
+
+    Submitting after a grace period recovers those cases: SerienStream's
+    player-prepare form returns the provider (VOE, ...) URL on submit even when
+    the Turnstile is unsolved -- exactly what the standalone H0melab downloader
+    relies on by submitting immediately.
+
+    Default: ON inside Docker only. A real desktop either gets the token or
+    genuinely cannot be auto-solved; forcing a submit there could also preempt a
+    slow-but-successful solve on a site that truly requires the token, so it
+    stays OFF unless explicitly enabled. Set MEDIAFORGE_CAPTCHA_FORCE_SUBMIT_DELAY
+    to a positive number to enable it anywhere (or change the Docker grace), to 0
+    to disable it, or set MEDIAFORGE_CAPTCHA_NO_FORCE_SUBMIT=1 to turn it off
+    everywhere including Docker.
+
+    MEDIAFORGE_CAPTCHA_DIRECT_SUBMIT=1 (the Settings → Captcha toggle) overrides
+    all of that with a short, always-on grace (_DIRECT_SUBMIT_DELAY): submit
+    almost immediately without trying to solve, the H0melab-style bypass.
+    """
+    import os
+    if _env_flag("MEDIAFORGE_CAPTCHA_NO_FORCE_SUBMIT"):
+        return 0
+    # "Direct submit" (Settings → Captcha): use our bypass straight away, like
+    # the H0melab downloader -- submit almost immediately instead of trying to
+    # solve first. Enabled everywhere, not only in Docker; wins over the Docker
+    # default but not over the kill-switch above.
+    if _env_flag("MEDIAFORGE_CAPTCHA_DIRECT_SUBMIT"):
+        return _DIRECT_SUBMIT_DELAY
+    raw = os.environ.get("MEDIAFORGE_CAPTCHA_FORCE_SUBMIT_DELAY", "")
+    if raw:
+        try:
+            v = int(raw)
+            return v if v >= 0 else _DEFAULT_FORCE_SUBMIT_DELAY
+        except (ValueError, TypeError):
+            pass
+    # Unset: on by default only where auto-solving is known to be unreliable.
+    return _DEFAULT_FORCE_SUBMIT_DELAY if _in_docker() else 0
+
+
+def _force_submit_now(since_ts, ready: bool) -> bool:
+    """True when a modal's "Weiter" form should be submitted despite no token.
+
+    Fallback gate shared by solve_sto_modal() and verify_aniworld_player().
+    *since_ts* is the ``time.time()`` the modal/gate became active (the solver's
+    loop start); the grace is measured from there. Fires only when the fallback
+    is enabled (see _captcha_force_submit_delay), the challenge is still unsolved
+    (``ready`` is False) and the grace has elapsed. Never fires once the widgets
+    are solved -- then the caller takes the normal ``ready`` path instead. The
+    callers check the provider URL at the top of every loop iteration before
+    reaching this, so a cookie-based redirect that needs no submit is already
+    captured and this only ever fires when something is genuinely gating.
+    """
+    if ready:
+        return False
+    delay = _captcha_force_submit_delay()
+    if delay <= 0:
+        return False
+    return since_ts is not None and (_time.time() - since_ts) >= delay
+
+
 def _install_stealth(context, ad_home=None, weiter_event=None) -> None:
     """Install ad + fingerprint defences on a patchright context: continuous
     overlay removal, optional WebGL spoof, and (when *ad_home* is given) the
@@ -2457,7 +2544,14 @@ def solve_sto_modal(episode_url: str, provider_name: str, language_label: str,
                 # ("Please tick this box if you want to proceed."), so Weiter
                 # is only clicked once *every* widget on the page has a token.
                 if not weiter_clicked:
-                    if challenge_solver.ready_to_submit(page, logger):
+                    ready = challenge_solver.ready_to_submit(page, logger)
+                    # Fallback: when the challenge never produces a token (a
+                    # GPU-less Docker/NAS whose software-rendered fingerprint
+                    # Cloudflare refuses), submit anyway after the grace period
+                    # instead of spinning until the timeout. See
+                    # _captcha_force_submit_delay() for the full rationale.
+                    force = _force_submit_now(start, ready)
+                    if ready or force:
                         # Remove ad overlays before clicking Weiter so the
                         # submit button click isn't hijacked by the overlay.
                         _remove_ad_overlays(page)
@@ -2466,7 +2560,10 @@ def solve_sto_modal(episode_url: str, provider_name: str, language_label: str,
                         # never races ahead of the flag being set ...
                         _weiter_submitted.set()
                         if _submit_challenge_form(page, logger):
-                            logger.warning("Submit clicked (all captcha tokens ready)")
+                            logger.warning(
+                                "Submit clicked (%s)",
+                                "all captcha tokens ready" if ready
+                                else "forced after grace without a captcha token")
                             weiter_clicked = True
                         else:
                             # ... and take it back when nothing was submitted.
@@ -2777,16 +2874,26 @@ def verify_aniworld_player(url: str, provider: str, language_id):
                 if final_url:
                     break
 
-                # Submit only once every widget in the modal has its token.
-                if not submitted.is_set() and solver.ready_to_submit(page, logger):
-                    _remove_ad_overlays(page)
-                    _focus_page(page)
-                    submitted.set()
-                    if _submit_challenge_form(page, logger):
-                        logger.info("AniWorld player gate submitted (all captcha tokens ready)")
-                    else:
-                        # Nothing went out: keep blocking third-party pages.
-                        submitted.clear()
+                # Submit once every widget in the modal has its token -- or, as a
+                # fallback, after the grace period when the challenge never
+                # produces one (GPU-less Docker/NAS; see
+                # _captcha_force_submit_delay). ready_to_submit() is still called
+                # every iteration so the widgets keep getting clicked meanwhile.
+                if not submitted.is_set():
+                    ready = solver.ready_to_submit(page, logger)
+                    force = _force_submit_now(start, ready)
+                    if ready or force:
+                        _remove_ad_overlays(page)
+                        _focus_page(page)
+                        submitted.set()
+                        if _submit_challenge_form(page, logger):
+                            logger.info(
+                                "AniWorld player gate submitted (%s)",
+                                "all captcha tokens ready" if ready
+                                else "forced after grace without a captcha token")
+                        else:
+                            # Nothing went out: keep blocking third-party pages.
+                            submitted.clear()
 
                 _time.sleep(0.8)
 
